@@ -1,9 +1,12 @@
 // cc-extract library — download, parsing, and state management
 //
 // This module ties the pieces together:
-//   - Downloading Archives from Common Crawl (async with reqwest)
-//   - `spawn_each`: running each Shard in a task of its own, so downloads
-//     go on while finished Shards are written
+//   - Downloading Archives from Common Crawl (async with reqwest), their
+//     bytes counted and, once a Bandwidth cap is set, paced under it
+//     (`bandwidth`)
+//   - `spawn_each`: running each Shard as a Job, in a task of its own, so
+//     downloads go on while finished Shards are written; as many Jobs at
+//     once as `Jobs` allows, a number the Ramp may set (`ramp`)
 //   - `parse_archive`: reading every record of an Archive once and handing
 //     it to each extractor
 //   - The results store: Sightings and done marks in kvrocks (`store`)
@@ -27,6 +30,7 @@
 // Shard offers (`format` says what Common Crawl publishes and where).
 
 pub mod artifact;
+pub mod bandwidth;
 pub mod charset;
 pub mod extractor;
 pub mod favicon_search;
@@ -35,12 +39,14 @@ pub mod inline_favicon;
 pub mod onion_search;
 pub mod page_record;
 pub mod plan;
+pub mod ramp;
 pub mod store;
 pub mod warc_parser;
 
 // Re-exports: the types callers need most, importable from the crate root
 // (`cc_extract::Sighting` rather than `cc_extract::artifact::Sighting`).
 pub use artifact::{ArtifactKind, Findings, Shard, Sighting, Sightings, merge_sightings};
+use bandwidth::BandwidthCap;
 pub use extractor::{
     Extractor, FaviconExtractor, InlineFaviconExtractor, OnionEngine, OnionExtractor,
 };
@@ -61,11 +67,15 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
 use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -173,16 +183,56 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// `reqwest`'s own message, `error decoding response body` (`error sending
 /// request` while waiting for the headers), doesn't.
 ///
+/// ## What the downloads receive, and the Bandwidth cap
+///
+/// Every download of a run goes through the client, on every Transport, so
+/// the client counts what they receive (`Traffic`): the body bytes, and the
+/// failures that may say too many downloads run at once. The Ramp reads
+/// both, then sets the Bandwidth cap (`cap_bandwidth`), under which every
+/// chunk of a body is paced from then on.
+///
 /// ## Cheap to clone
 ///
 /// `reqwest::Client` keeps its connection pool behind an `Arc`, so cloning
 /// it, and this struct with it, only increments a reference count: every
-/// clone shares the pool.
+/// clone shares the pool, and the `Traffic`, behind an `Arc` of its own.
 #[derive(Clone)]
 pub struct HttpClient {
     client: reqwest::Client,
     read_timeout: Duration,
+    traffic: Arc<Traffic>,
 }
+
+/// What all the downloads through one `HttpClient` and its clones received,
+/// and the Bandwidth cap they are paced under once set.
+///
+/// ## Atomics: counters shared across tasks
+///
+/// Downloads run in tasks of their own, on any thread, each adding to the
+/// same counts. A plain `u64` can't be changed through the shared `&` every
+/// task holds; an `AtomicU64` can: `fetch_add` adds in one indivisible step,
+/// so two threads adding at once lose neither addition, without a lock.
+/// `Ordering::Relaxed` asks for that alone: no other memory is read or
+/// written in step with these counts, so no stronger ordering is needed.
+///
+/// ## `OnceLock`: set once, then read without a lock
+///
+/// The cap is set once, at the end of the Ramp, and read for every chunk
+/// after. `OnceLock::set` stores a value the first time only; `get` returns
+/// it, or `None` before, without locking anything.
+#[derive(Default)]
+struct Traffic {
+    /// Body bytes received.
+    received: AtomicU64,
+    /// Download failures that may say too many downloads run at once.
+    overload_failures: AtomicU64,
+    cap: OnceLock<BandwidthCap>,
+}
+
+/// How many of the longest waits for the Bandwidth cap fit in the read
+/// timeout: 10, so a wait lasts at most a tenth of it, and a paced download
+/// is never left unread anywhere near it.
+const LONGEST_WAITS_PER_READ_TIMEOUT: u32 = 10;
 
 impl HttpClient {
     /// A client whose connections time out after 30 s, and whose reads
@@ -195,7 +245,42 @@ impl HttpClient {
         Ok(HttpClient {
             client,
             read_timeout,
+            traffic: Arc::default(),
         })
+    }
+
+    /// Cap the bandwidth of every download through this client and its
+    /// clones, together, at `bytes_per_second`, for as long as they live.
+    /// Each wait lasts at most a tenth of the read timeout (see
+    /// `BandwidthCap`).
+    ///
+    /// Set once: the Ramp sets the cap for the rest of the run.
+    pub fn cap_bandwidth(&self, bytes_per_second: f64) {
+        let longest_wait = self.read_timeout / LONGEST_WAITS_PER_READ_TIMEOUT;
+        let cap = BandwidthCap::new(bytes_per_second, longest_wait);
+        if self.traffic.cap.set(cap).is_err() {
+            panic!("the Bandwidth cap is set once");
+        }
+    }
+
+    /// The body bytes all downloads through this client received so far.
+    pub fn bytes_received(&self) -> u64 {
+        self.traffic.received.load(Ordering::Relaxed)
+    }
+
+    /// How many downloads through this client failed in a way that may say
+    /// too many run at once: an HTTP status that asks to come back later
+    /// (5xx, 408, 429), a timeout, a connection error, a body cut short. A
+    /// failure that repeats (`download_failure_repeats`) says nothing of how
+    /// many run, and a local file the client never sees.
+    pub fn overload_failures(&self) -> u64 {
+        self.traffic.overload_failures.load(Ordering::Relaxed)
+    }
+
+    fn note_overload_failure(&self) {
+        self.traffic
+            .overload_failures
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Request `url`, and return the response once its headers arrived. An
@@ -206,7 +291,34 @@ impl HttpClient {
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|err| self.download_error(err.into()))
+            .map_err(|err| {
+                if !download_failure_repeats(&err) {
+                    self.note_overload_failure();
+                }
+                self.download_error(err.into())
+            })
+    }
+
+    /// The next chunk of `response`'s body, `None` once it ended: counted,
+    /// then, once the Bandwidth cap is set, paced under it. A failure to
+    /// read it (a timeout, a connection cut, a body short of its
+    /// `Content-Length`) is counted as one that may say too many.
+    async fn next_chunk(&self, response: &mut reqwest::Response) -> reqwest::Result<Option<Bytes>> {
+        // `inspect_err` runs a closure on the error, by reference, and
+        // passes the `Result` on unchanged: `?` then returns the error.
+        let chunk = response
+            .chunk()
+            .await
+            .inspect_err(|_| self.note_overload_failure())?;
+        if let Some(chunk) = &chunk {
+            self.traffic
+                .received
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            if let Some(cap) = self.traffic.cap.get() {
+                cap.take(chunk.len()).await;
+            }
+        }
+        Ok(chunk)
     }
 
     /// `err` as a download reports it: the read timeout says that no data
@@ -344,13 +456,13 @@ pub async fn download_to(
         eprintln!("  [{}] Size: {:.1} MB", filename, size as f64 / 1_048_576.0);
     }
 
-    // `response.chunk()` yields `Option<Bytes>`: each call returns the next
+    // `next_chunk` yields `Option<Bytes>`: each call returns the next
     // piece of the body, or `None` when complete. `try_unfold` turns those
     // calls into a `Stream`, the shape `save_archive` reads: it threads the
     // response from one call to the next, and stops at the first `None` or
     // error.
     let chunks = stream::try_unfold(response, |mut response| async move {
-        let chunk = response.chunk().await?;
+        let chunk = client.next_chunk(&mut response).await?;
         Ok::<_, reqwest::Error>(chunk.map(|chunk| (chunk, response)))
     });
     save_archive(chunks, total_size, local_path)
@@ -538,8 +650,8 @@ pub async fn download_to_memory(
     let mut bytes_read: u64 = 0;
     let mut last_report: u64 = 0;
 
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = client
+        .next_chunk(&mut response)
         .await
         .map_err(|err| client.download_error(err.into()))?
     {
@@ -587,12 +699,134 @@ pub async fn download_to_memory(
 // Running Shards concurrently
 // ---------------------------------------------------------------------------
 
-/// Run each of `futures` in a task of its own, at most `jobs` at once, and
-/// yield their outputs as they finish, in any order.
+/// How many Jobs may run at once: set when the run starts, changed by the
+/// Ramp while they run. Cheap to clone: clones share the count.
+///
+/// ## Semaphore permits
+///
+/// A `tokio::sync::Semaphore` holds a number of permits. `acquire` takes
+/// one, waiting until one is free; dropping it gives it back, and the
+/// first task waiting takes it. A Job holds one for as long as it runs, so
+/// with n permits, at most n run.
+///
+/// `add_permits` adds free permits: as many more Jobs start at once.
+/// Lowering is harder: `forget_permits` removes only free permits, not
+/// those Jobs hold. The others are retired as Jobs finish, each forgetting
+/// its permit (`OwnedSemaphorePermit::forget`) rather than giving it back:
+/// the Jobs above the new number finish their Shard, and no new one starts
+/// until fewer run.
+#[derive(Clone)]
+pub struct Jobs {
+    inner: Arc<JobsInner>,
+}
+
+struct JobsInner {
+    /// `acquire_owned` takes the semaphore by `Arc`: the permit it returns
+    /// keeps it alive, borrowing nothing.
+    permits: Arc<Semaphore>,
+    /// Permits still to retire as Jobs finish. Lowering the Jobs and a Job
+    /// finishing both hold the lock, so a permit given back is never one
+    /// that was to be retired.
+    to_retire: Mutex<usize>,
+    /// How many Jobs started.
+    started: AtomicUsize,
+    /// The most Jobs ever allowed.
+    most: usize,
+}
+
+impl Jobs {
+    /// `allowed` Jobs at once at first. `spawn_each` never runs more than
+    /// `most` at once, however many are added.
+    pub fn new(allowed: usize, most: usize) -> Self {
+        Jobs {
+            inner: Arc::new(JobsInner {
+                permits: Arc::new(Semaphore::new(allowed)),
+                to_retire: Mutex::new(0),
+                started: AtomicUsize::new(0),
+                most,
+            }),
+        }
+    }
+
+    /// The most Jobs ever allowed at once.
+    pub fn most(&self) -> usize {
+        self.inner.most
+    }
+
+    /// How many Jobs started so far, finished or not.
+    pub fn started(&self) -> usize {
+        self.inner.started.load(Ordering::Relaxed)
+    }
+
+    /// Allow `count` more Jobs at once: as many waiting Shards start.
+    pub fn add(&self, count: usize) {
+        self.inner.permits.add_permits(count);
+    }
+
+    /// Allow `count` fewer Jobs at once: the running ones finish their
+    /// Shard, and no Shard starts until fewer run than the new number.
+    pub fn remove(&self, count: usize) {
+        let mut to_retire = self
+            .inner
+            .to_retire
+            .lock()
+            .expect("no Job panics holding the lock");
+        let removed = self.inner.permits.forget_permits(count);
+        *to_retire += count - removed;
+    }
+
+    /// Wait for a Job to be allowed, and start it: it runs until the value
+    /// returned is dropped.
+    async fn start(&self) -> RunningJob {
+        let permit = Arc::clone(&self.inner.permits)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        self.inner.started.fetch_add(1, Ordering::Relaxed);
+        RunningJob {
+            permit: Some(permit),
+            jobs: self.clone(),
+        }
+    }
+}
+
+/// A running Job's permit: given back when the Job ends, or retired if Jobs
+/// were removed meanwhile (see `Jobs`).
+struct RunningJob {
+    /// `None` only once dropped. An `Option` because `Drop::drop` gets the
+    /// struct by `&mut`, and can't move a field out of it: `take` moves the
+    /// permit out, leaving `None`, so it can be passed by value to
+    /// `forget`.
+    permit: Option<OwnedSemaphorePermit>,
+    jobs: Jobs,
+}
+
+impl Drop for RunningJob {
+    fn drop(&mut self) {
+        let mut to_retire = self
+            .jobs
+            .inner
+            .to_retire
+            .lock()
+            .expect("no Job panics holding the lock");
+        let permit = self.permit.take().expect("dropped once");
+        if *to_retire > 0 {
+            *to_retire -= 1;
+            permit.forget();
+        } else {
+            // Given back while the lock is held: `remove` can't count it
+            // as held meanwhile.
+            drop(permit);
+        }
+    }
+}
+
+/// Run each of `futures` as a Job, in a task of its own, as many at once as
+/// `jobs` allows, and yield their outputs as they finish, in any order.
 ///
 /// ## Why tasks
 ///
-/// `buffer_unordered(jobs)` alone runs the futures inside the stream: they
+/// `buffer_unordered(n)` alone runs the futures inside the stream: they
 /// make progress only while the stream is polled, that is while its
 /// consumer waits for the next output. The crawl's consumer writes each
 /// finished Shard to the store in between; a download left unpolled for
@@ -603,15 +837,22 @@ pub async fn download_to_memory(
 /// `tokio::spawn` hands a future to the runtime, which runs it on its own
 /// whatever the stream's consumer is doing; the stream then only waits for
 /// each task's `JoinHandle`. A future is spawned when `buffer_unordered`
-/// starts it, so no more than `jobs` run or wait to be taken at once, and
-/// a slow consumer holds the next ones back instead of failing them.
+/// takes it, so no more than `jobs.most()` wait for a Job, run or wait to
+/// be taken at once, and a slow consumer holds the next ones back instead
+/// of failing them.
+///
+/// Each task first waits for a Job to be allowed (`Jobs`), and gives it
+/// back once its future is done, before its output is taken: a Job ends
+/// with its Shard. With as many Jobs allowed as `jobs.most()`, none ever
+/// waits.
 ///
 /// ## `Send + 'static`
 ///
 /// The runtime may run a task on any of its threads (`Send`) and for as
 /// long as it takes, past the function that spawned it (`'static`): a
 /// spawned future owns everything it uses, borrowing nothing from its
-/// caller. Its output comes back across threads too.
+/// caller: each task has a clone of `jobs`. Its output comes back across
+/// threads too.
 ///
 /// ## A panicking task
 ///
@@ -619,23 +860,32 @@ pub async fn download_to_memory(
 /// `JoinHandle` returns it as a `JoinError`. It is resumed here, in the
 /// consumer, as it would have gone on without the task: a bug, not a Shard
 /// to skip quietly. (A `JoinError` can also mean the task was cancelled,
-/// which none of these ever is: `into_panic` itself panics then.)
+/// which none of these ever is: `into_panic` itself panics then.) Its Job
+/// ends as the panic unwinds the task.
 pub fn spawn_each<F>(
     futures: impl IntoIterator<Item = F>,
-    jobs: usize,
+    jobs: Jobs,
 ) -> impl Stream<Item = F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let most = jobs.most();
     stream::iter(futures)
-        .map(|future| async move {
-            match tokio::spawn(future).await {
-                Ok(output) => output,
-                Err(err) => panic::resume_unwind(err.into_panic()),
+        .map(move |future| {
+            let jobs = jobs.clone();
+            async move {
+                let task = tokio::spawn(async move {
+                    let _job = jobs.start().await;
+                    future.await
+                });
+                match task.await {
+                    Ok(output) => output,
+                    Err(err) => panic::resume_unwind(err.into_panic()),
+                }
             }
         })
-        .buffer_unordered(jobs)
+        .buffer_unordered(most)
 }
 
 // ---------------------------------------------------------------------------

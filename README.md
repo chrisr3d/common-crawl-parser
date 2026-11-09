@@ -124,12 +124,13 @@ Arguments:
 Options:
   -l, --limit <LIMIT>                Number of paths to process after --offset, the Slice (default: all the rest)
   -o, --offset <OFFSET>              Skip the first N paths in the file (for SLURM array partitioning) [default: 0]
-  -j, --jobs <JOBS>                  Number of concurrent download+parse tasks (default: number of CPU cores)
+  -j, --jobs <JOBS>                  Number of Jobs, Shards downloaded and parsed at once (default: number of CPU cores)
   -d, --delete                       Delete each Shard's Archives once parsed
   -e, --extract <EXTRACT>            Artifact kinds to extract, comma-separated [default: onion,favicon] [possible values: onion, favicon, inline-favicon]
       --formats <FORMATS>            Formats to download for every Shard, comma-separated (default: for each kind, those finding the most: WARC) [possible values: warc, wat, wet]
   -t, --transport <TRANSPORT>        How downloaded Archives reach the parser [default: disk] [possible values: disk, memory, mmap]
       --max-memory <GB>              Most RAM this process's in-memory downloads may hold, in GB of 2^30 bytes (default: the available RAM)
+      --bandwidth-share[=<PERCENT>]  Start with a Ramp of Jobs measuring the download rate, then cap all downloads at PERCENT of the highest rate seen (75 if given alone)
       --onion-engine <ONION_ENGINE>  Search used to find .onion addresses [default: memchr] [possible values: memchr, regex]
       --kvrocks <SOCKET|URL>         kvrocks store receiving results and done marks: a Unix socket path, or a redis://host:port URL [default: /tmp/kvrocks.sock]
       --save-images <DIR>            Save each inline favicon image as DIR/<first 2 hex digits of its SHA-256>/<SHA-256>
