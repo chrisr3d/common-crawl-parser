@@ -14,7 +14,7 @@ Common Crawl publishes petabytes of crawled web pages. Each Shard of a Crawl (on
 | `favicon` (default) | Favicon URLs that HTML pages declare | WARC, then WAT |
 | `inline-favicon` | Favicon images that HTML pages embed as base64 `data:` URIs | WARC |
 
-The words used here (Shard, Format, Archive, Artifact, Sighting, Plan) are defined in [`GLOSSARY.md`](GLOSSARY.md).
+The words used here (Shard, Format, Archive, Artifact, Sighting, Plan, Job, Ramp, Bandwidth cap) are defined in [`GLOSSARY.md`](GLOSSARY.md).
 
 ## Features
 
@@ -30,7 +30,7 @@ The project was built incrementally and now features the following:
 8. **Ripgrep-style parsing** — Transport (`-t`) and onion search engine (`--onion-engine`) selectable at runtime
 9. **Sighting metadata** — Record the page URL, crawl date and Shard of each Artifact found
 10. **In-memory parsing** — Parse from memory with `--transport memory` to skip disk I/O entirely
-11. **Resource guards** — Layered concurrency caps (CPU cores, available RAM, a process's share of it with `--max-memory`) prevent oversubscription and OOM
+11. **Resource guards** — Layered concurrency caps (CPU cores, available RAM, a process's share of it with `--max-memory`) prevent oversubscription and OOM; with `--bandwidth-share`, a Ramp of Jobs measures the download rate at the start, then a Bandwidth cap keeps all downloads to a share of it (75 % by default), leaving the rest of the link to whatever else uses it
 12. **Incremental extraction** — Pick Artifact kinds with `-e`; a later run adds kinds without redoing the ones already done
 13. **Format planning** — Per Shard, each requested kind reads the Formats that find the most of it: WARC (~1 GB). `--formats` forces smaller ones: with `wat,wet` (~240 MB), `onion` reads WAT + WET and `favicon` WAT, finding a little less. An Archive given up sends each kind reading it to its next Formats
 14. **HPC batch mode** — Split a Crawl across processes with `--offset` and `--limit`, each covering its own Slice of the paths file, all writing to one store; running the same command again retries only what its Slice left undone, and an Archive failing the same way on 3 runs is given up instead of retried forever. Across several nodes, every node writes to one store over TCP (the SLURM example in [`examples/slurm/`](examples/slurm/))
@@ -51,7 +51,7 @@ Each step introduces new Rust fundamentals:
 - Adding and using external crates
 - Async programming with `tokio`
 - Regex and string processing
-- Concurrency patterns
+- Concurrency patterns: semaphore permits, atomics shared across tasks, a token bucket over `tokio::time`
 - Serialization with `serde` derive macros, and zero-copy deserialization with `Cow`
 - Trait objects (`Box<dyn Extractor>`) and generic functions over a trait
 - In-memory I/O with `std::io::Cursor`
@@ -97,6 +97,8 @@ cargo run -- warc.paths -t disk                # parse from the downloaded file 
 cargo run -- warc.paths -t memory              # parse from memory (no disk I/O)
 cargo run -- warc.paths -t memory --max-memory 12  # ... holding at most 12 GB of Archives
 cargo run -- warc.paths -t mmap                # decompress + mmap (needs disk space)
+cargo run -- warc.paths --bandwidth-share      # Ramp of Jobs, then downloads capped at 75 % of its highest rate
+cargo run -- warc.paths --bandwidth-share=50   # ... at 50 %, for a run started while others download
 cargo run -- warc.paths --onion-engine regex   # regex::bytes instead of memchr (default)
 cargo run -- warc.paths.gz -l 3 -j 2 -d        # combined (short flags)
 cargo run -- warc.paths.gz -l 3 -j 2 -t memory -e onion  # combined with in-memory parsing
@@ -187,11 +189,18 @@ of a WARC), SIMD literal search replaces the regex engine, `zlib-ng` backend for
 decompression.
 
 The `memory` Transport holds every Archive of a Shard's Plan in RAM (~1 GB for WARC, the
-default; ~240 MB for WAT + WET) × concurrent jobs. Layered resource guards automatically cap
-concurrency: jobs are limited to 2× CPU cores, and with `--transport memory`, further limited by
+default; ~240 MB for WAT + WET) × concurrent Jobs. Layered resource guards automatically cap
+concurrency: Jobs are limited to 2× CPU cores, and with `--transport memory`, further limited by
 available RAM (queried on macOS and Linux), or `--max-memory` GB if lower, divided by the
 largest estimated Plan among the scheduled Shards, to prevent OOM. Processes sharing a machine each
 see all of its available RAM: `--max-memory` gives each one its share.
+
+With `--bandwidth-share`, the run starts with one Job and a Ramp adds one every 5 s while each
+raises the download rate; it then caps all downloads at a share of the highest rate seen (75 %
+by default), with the fewest Jobs reaching that cap plus one, to the end of the run: the
+services sharing the link keep the rest. Runs started together each measure their part of the
+link; give a run started while others download a smaller share. See
+[`FEATURES.md`](documentation/FEATURES.md#8-concurrency-and-resource-guards), section 8.
 
 ## Results Store
 

@@ -1654,3 +1654,93 @@ each Archive and dropped when it fails. It only catches unwinding panics: an abo
 **`escape_ascii` for bytes in a message**
 `<[u8]>::escape_ascii()` displays bytes as text, printable ASCII as is and the rest escaped
 (`\xff`, `\"`), so an error can quote a malformed value without assuming it is UTF-8.
+
+## Step 36: The Ramp, a Bandwidth Cap and the Number of Jobs
+
+### What we built
+
+A crawl on a machine that also serves online services took the whole link: 16 Jobs flooded a
+local network, and a 503 answered ~22 % of the WARC downloads. `-j` alone can't hold a rate:
+one Job downloaded at ~50 MB/s alone, ~9 MB/s each among 16, and Common Crawl's speed changes
+with its load. So `--bandwidth-share[=PERCENT]` (opt-in, 75 when given alone) measures what the
+run can get, on its own Shards, and caps it at a share of that.
+
+- **The Ramp** (`src/ramp.rs`): the run starts with one Job; every 5 s the Ramp reads the rate
+  of the step (body bytes all downloads received, over its duration) and adds a Job, until the
+  most Jobs allowed (`-j`, after the CPU and memory caps), no Shard left to start, a Job
+  raising the rate by less than 10 %, or, with 2 Jobs or more, a download failure that may say
+  too many (5xx, 408, 429, a timeout, a connection error, a body cut short). On the last two,
+  the Job just added is dropped. `decide` takes these decisions from the steps alone, a pure
+  function; it then sets the cap (the share of the highest step rate) and the Jobs (the fewest
+  whose step reached the cap, plus one for the time each spends parsing, at most where the Ramp
+  stopped). No byte received at all: no cap, the Jobs where the Ramp stopped. `run` measures
+  the steps in a task of its own, prints each, and carries the decisions out.
+- **The Bandwidth cap** (`src/bandwidth.rs`): `BandwidthCap`, a token bucket shared by every
+  download. `HttpClient` reads every body through `next_chunk`, which counts the chunk's bytes
+  and, once the cap is set (`cap_bandwidth`), waits until the cap has let them through: on
+  every Transport, as all of them download through the client. No wait lasts more than a tenth
+  of the read timeout, so pacing never fails a download; a cap too low to hold that way is
+  exceeded instead. The client also counts the failures that may say too many, at the source
+  (`get` and `next_chunk`), so a local file's error never counts.
+- **Jobs that change while they run** (`src/lib.rs`): `Jobs`, a semaphore's permits that every
+  Job holds while it runs. `spawn_each` takes a `Jobs` instead of a count: it spawns up to
+  `most` tasks, each waiting for a permit. The Ramp adds permits, then removes those above the
+  number it set: the free ones at once, the held ones as their Jobs finish. Without the flag,
+  all permits are there from the start and none is ever waited for: the run behaves as before.
+- **Output**: each Ramp step and what it set on stderr; the summary adds the average download
+  rate after the Ramp, against the cap.
+- **Tests**: unit tests of `decide` (plateau, failures with 1 Job and with more, every limit,
+  no byte received, a share of 100, the + 1 and its bound) and of the bucket, on a paused clock
+  (bytes through the cap take their time, several downloads share it, no wait longer than its
+  bound whatever the cap); in `tests/download.rs`, capped downloads to disk and memory from a
+  local server, a cap too low exceeded rather than failing, and the counts the Ramp reads; the
+  new `tests/jobs.rs` (at most n Jobs, more after adding, the running ones finishing after
+  removing); and the flag's values in `src/main.rs`.
+
+### Rust concepts introduced
+
+**`Semaphore` permits**
+`tokio::sync::Semaphore` holds permits: `acquire_owned().await` takes one, waiting until one is
+free, and returns an `OwnedSemaphorePermit` that gives it back when dropped, waking the first
+task waiting. `acquire_owned` takes the semaphore by `Arc`, so the permit borrows nothing and
+can live in a spawned task. `add_permits(n)` adds free permits; `forget_permits(n)` removes free
+ones only, returning how many; `OwnedSemaphorePermit::forget` drops a permit without giving it
+back. `RunningJob`'s `Drop` gives its permit back or forgets it, under the lock `remove` takes
+too, so a permit can't slip back in between.
+
+**Atomics shared across tasks**
+`AtomicU64::fetch_add` adds in one indivisible step: tasks on several threads add to the same
+count through a shared `&`, without a lock, and lose no addition. `Ordering::Relaxed` asks for
+that atomicity alone: no other memory is read or written in step with the count. One `Arc`
+holds the counts for every clone of the `HttpClient`.
+
+**`OnceLock`**
+`std::sync::OnceLock<T>` is set once (`set` fails after the first time) and read without a lock
+(`get` returns `None` before). The Bandwidth cap is set at the end of the Ramp and read for
+every chunk after.
+
+**A token bucket over `tokio::time`**
+The bucket keeps no token count: `paid_until`, the instant all bytes taken so far are paid for
+at the rate. Taking n bytes moves it n / rate later, and the download waits with
+`tokio::time::sleep_until`. A `std::sync::Mutex` guards it: held for a few operations and never
+across an `.await`, a blocking lock suits async code, and costs less than tokio's own. Seconds
+are compared as `f64` before any `Duration` is made of them: `Duration::from_secs_f64` panics
+past what a `u64` of seconds holds.
+
+**A paused clock in tests**
+With tokio's `test-util` feature, `#[tokio::test(start_paused = true)]` pauses the runtime's
+clock: once every task waits, it jumps to the next timer. Waits cost no real time, and the
+durations `tokio::time::Instant` measures are exact; `sleep(1 ms)` then lets every other task
+run as far as it can.
+
+**clap: an optional value, after `=` only**
+`num_args = 0..=1` lets a flag come with a value or without; `default_missing_value = "75"` is
+the value without one, and an absent flag gives `None` in an `Option<u8>`. `require_equals =
+true` takes a value only after `=`, so `--bandwidth-share paths.gz` leaves `paths.gz` to the
+positional argument. `value_parser!(u8).range(1..=100)` refuses other values with exit status
+2. `Config::try_parse_from` parses a given argument list, returning a `clap::Error` (whose
+`exit_code` is 2) rather than exiting: unit tests use it.
+
+**Slice patterns**
+`match steps { [.., previous, latest] => ..., _ => ... }` matches a slice of 2 elements or
+more, binding the last two; `..` stands for any number before them.

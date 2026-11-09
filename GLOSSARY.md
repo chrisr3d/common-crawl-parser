@@ -64,6 +64,18 @@ _Avoid_: strategy
 A contiguous range of a paths file's lines, given to one run; running the same command again covers the same lines.
 _Avoid_: range, chunk, partition (and slice for a Shard)
 
+**Job**:
+One Shard being downloaded and parsed; a run has a bounded number of Jobs going at once, each starting the next Shard when its own is done.
+_Avoid_: task, worker
+
+**Ramp**:
+The start of a run where Jobs are added one at a time, while each new one still raises the total download rate, until a limit; it sets the run's Bandwidth cap and number of Jobs, both kept to the end of the run.
+_Avoid_: probe, check run, resources check
+
+**Bandwidth cap**:
+The download rate that all of a run's Jobs together never exceed: a share of the highest rate its Ramp saw, leaving the rest of the link to whatever else uses it.
+_Avoid_: throttle (that is Common Crawl's own limit), rate limit
+
 **Given-up Archive**:
 An Archive that failed to download or parse, for a reason that repeats (such as a 404, bytes corrupt at the source, or a bug its bytes trigger), on enough runs that no Plan reading it is scheduled again.
 _Avoid_: hopeless Shard, dead Archive, failed Archive

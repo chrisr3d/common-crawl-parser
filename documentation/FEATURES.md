@@ -131,7 +131,7 @@ different Plans.
 ## 3. Download
 
 Each Archive is fetched over HTTPS with `reqwest` (rustls, no OpenSSL). One HTTP
-client is shared by all jobs so connections are reused. Progress is printed every
+client is shared by all Jobs so connections are reused. Progress is printed every
 10 MB. A Shard's Archives are downloaded one after the other; Shards download
 concurrently.
 
@@ -174,6 +174,19 @@ failed by TCP keepalive (on in `reqwest`: a probe after 15 s idle, then every
 15 s, 3 unanswered in a row fail it, about a minute in all); the 60 s read
 timeout catches a peer that still answers the probes but sends nothing. The
 bound is fixed, with no option to change it.
+
+With `--bandwidth-share`, downloads are paced under the Bandwidth cap once the
+Ramp has set it (section 8): all of them together, on every Transport, receive
+no more than the cap. Each chunk of a body, once received, waits until the cap
+has let its bytes through, and the next one is read only then; meanwhile the
+connection's buffers fill up and TCP holds the server back, so the link itself
+carries no more. Chunks of all downloads are paced in the order they arrive: a
+Job downloading alone gets the whole cap, several share it. After a pause (every
+Job parsing, say), the downloads may get up to 50 ms of the cap ahead. No wait
+lasts more than a tenth of the read timeout (6 s), so pacing never makes a
+download fail: a cap too low to hold that way, under about 70 KB/s per Job (one
+chunk of up to ~400 KB, the most the HTTP client hands out at once, per 6 s), is
+exceeded instead.
 
 ## 4. Reading records
 
@@ -563,17 +576,18 @@ pairs already done (see section 9, resuming).
 
 ## 8. Concurrency and resource guards
 
-Each Shard is processed in a Tokio task of its own, up to `jobs` at once, and
-results are consumed as soon as any one finishes. Downloads are async; parsing
-runs under `spawn_blocking` so it doesn't stall downloads. Results are written
-to the store one Shard at a time on the main task, so no locks are needed.
-While a Shard is written, the Shards in flight go on downloading and parsing;
-the next one starts once the main task takes a result. A slow store (one
-server shared by many writers) holds finished Shards back, at most `jobs` of
-them, and slows the crawl down: it doesn't fail the downloads in flight,
-however long a write takes.
+Each Shard is processed as a Job, in a Tokio task of its own, as many Jobs at
+once as the run allows, and results are consumed as soon as any one
+finishes. Downloads are async; parsing runs under `spawn_blocking` so it
+doesn't stall downloads. Results are written to the store one Shard at a time
+on the main task, so no locks are needed. While a Shard is written, the
+Shards in flight go on downloading and parsing; the next one starts once the
+main task takes a result. A slow store (one server shared by many writers)
+holds finished Shards back, at most `jobs` of them, and slows the crawl down:
+it doesn't fail the downloads in flight, however long a write takes.
 
-The number of jobs (default: one per logical CPU core) is capped in two steps:
+The number of Jobs (`-j`, default: one per logical CPU core) is limited in
+three steps, the third with `--bandwidth-share` only:
 
 1. At most 2x the number of logical CPU cores.
 2. With `--transport memory` only, at most `memory / largest Plan`, where the
@@ -583,15 +597,77 @@ The number of jobs (default: one per logical CPU core) is capped in two steps:
    of the available RAM and `--max-memory` (in GB of 2^30 bytes, fractions
    allowed). RAM is read from `sysctl` on macOS or `/proc/meminfo` on Linux
    (`MemAvailable`); on other platforms `--max-memory` alone caps, and
-   without it this cap is skipped. Never fewer than one job.
+   without it this cap is skipped. Never fewer than one Job.
+3. With `--bandwidth-share` only, the Ramp sets it, up to the result of the
+   first two (below).
 
-Each cap prints a warning when it lowers the requested value, the memory one
-saying whether the available RAM or `--max-memory` lowered it. Every process
-reads the available RAM of the whole machine: several processes sharing one
-each see all of it, so each needs `--max-memory` set to its share (the
-machine's RAM divided by the number of processes). Without `--transport
-memory`, `--max-memory` is accepted, and a start-up line says it has no
-effect.
+Each of the first two caps prints a warning when it lowers the requested
+value, the memory one saying whether the available RAM or `--max-memory`
+lowered it. Every process reads the available RAM of the whole machine:
+several processes sharing one each see all of it, so each needs
+`--max-memory` set to its share (the machine's RAM divided by the number of
+processes). Without `--transport memory`, `--max-memory` is accepted, and a
+start-up line says it has no effect.
+
+### The Ramp and the Bandwidth cap (`--bandwidth-share`)
+
+A run on a machine that also serves online services can leave them part of the
+link. With `--bandwidth-share[=PERCENT]`, the run starts with a Ramp: one Job,
+then one more every 5 s while each raises the total download rate, read at the
+end of each step as the body bytes all downloads received during it, over its
+duration. The Ramp stops at the first of:
+
+- the Jobs the first two steps above allow;
+- no Shard left to start;
+- a plateau: the Job just added raised the rate by less than 10 %;
+- with 2 Jobs or more, a download failing during the step in a way that may
+  say too many run at once: an HTTP 5xx, 408 or 429, a timeout, a connection
+  error, a body cut short. Not a failure that repeats (a 404), nor a local
+  file that can't be written. With a single Job a failure says nothing about
+  too many Jobs: its Shard fails as without the Ramp, and the Ramp measures on
+  with the next one.
+
+On a plateau or a failure, the Job just added is dropped again. Then, for the
+rest of the run:
+
+- the Bandwidth cap is PERCENT (1 to 100, 75 when the flag is given alone) of
+  the highest step rate seen; all downloads together never exceed it (section
+  3);
+- the Jobs are the fewest whose step rate reached the cap, plus one for the ~6
+  s each Job spends parsing rather than downloading, but no more than where
+  the Ramp stopped. Jobs above that number finish their Shard, and no new
+  Shard starts until fewer run;
+- if no byte arrived during the whole Ramp (every Archive already in
+  `download/`, say), there is no rate to share: no cap is set, and the Jobs
+  stay where the Ramp stopped, as without the flag.
+
+The Ramp measures the run's own Shards, from the run's own bytes (no `/proc`,
+on any platform): they are parsed, written, marked done or left undone like any
+other. Each step is printed on stderr, then what the Ramp set, in MB of 2^20
+bytes as every size the run prints:
+
+```text
+Ramp: 1 Job(s), 48.3 MB/s
+Ramp: 2 Job(s), 92.0 MB/s
+Ramp: 3 Job(s), 130.4 MB/s
+Ramp: 4 Job(s), 135.1 MB/s
+Ramp stopped: Job 4 raised the rate by less than 10 %, dropped
+Bandwidth cap: 101.3 MB/s (75 % of 135.1 MB/s, the highest rate seen), with 3 Job(s)
+```
+
+The summary adds the average download rate after the Ramp, against the cap
+(`Download rate after the Ramp: 97.8 MB/s on average (Bandwidth cap: 101.3
+MB/s)`); a run whose Shards all ended before its Ramp did says so, and set no
+cap. Without the flag there is no Ramp, no cap and no such line: the Jobs are
+the result of the first two steps, from the start.
+
+75 % follows the usual planning rule that a link kept under 70-80 % busy keeps
+its queues short. If Common Crawl rather than the link set the plateau, every
+share is safe, and a lower one only costs speed. Runs sharing a link don't
+coordinate: runs started together (as `examples/slurm/crawl.sh` starts the
+processes of a node) each measure their part of it, together about the share;
+a run started while others download sees only what they leave, so give it a
+smaller share.
 
 ## 9. The results store
 
@@ -786,12 +862,13 @@ own machine can reach.
 | `<INPUT>` | | Paths file (WARC, WAT or WET), plain or `.gz`. Required. |
 | `-l`, `--limit N` | all | Cover the N paths after the offset, the Slice: Shards done skipped, none after it read |
 | `-o`, `--offset N` | 0 | Skip the first N paths |
-| `-j`, `--jobs N` | CPU cores | Shards in flight at once (capped, see section 8) |
+| `-j`, `--jobs N` | CPU cores | Jobs: Shards in flight at once (capped, and with `--bandwidth-share` set by the Ramp, see section 8) |
 | `-d`, `--delete` | off | Delete each Shard's Archives from `download/` once parsed (not with `-t memory`) |
 | `-e`, `--extract K,...` | `onion,favicon` | Artifact kinds: `onion`, `favicon`, `inline-favicon` |
 | `--formats F,...` | per kind, those finding the most (WARC) | Force the Formats a run may download: `warc`, `wat`, `wet` (section 2) |
 | `-t`, `--transport T` | `disk` | `disk`, `memory` or `mmap` |
 | `--max-memory GB` | available RAM | With `-t memory`, the most RAM the process's downloads may hold, in GB of 2^30 bytes (section 8) |
+| `--bandwidth-share[=PERCENT]` | off; 75 when given alone | Start with a Ramp of Jobs, then cap all downloads at PERCENT (1 to 100) of the highest rate it saw, with the Jobs reaching it (section 8). The `=` is required: `--bandwidth-share paths.gz` reads `paths.gz` as the paths file |
 | `--onion-engine E` | `memchr` | `memchr` or `regex` |
 | `--kvrocks SOCKET\|URL` | `/tmp/kvrocks.sock` | The store: a Unix socket path, or `redis://host:port` |
 | `--save-images DIR` | off | Write each inline favicon image to `DIR/<first two hex digits of its SHA-256>/<SHA-256>` (section 7) |
@@ -885,6 +962,16 @@ Behaviour that is surprising or incomplete today, roughly in order of impact.
   given-up list show it, so a run tells whether damaged Archives break at
   their start or further in, where reading on from the next gzip member
   would keep the records on either side of the fault.
+- **The Ramp measures once per run.** The Bandwidth cap and the Jobs it sets
+  hold to the end of the run: later changes in Common Crawl's speed or in the
+  traffic of the services sharing the link are not followed.
+- **The Bandwidth cap is a share of what was free during the Ramp, not of the
+  link.** Services busy during the Ramp leave a lower rate to measure, and the
+  cap is lower; quiet then, they leave a higher one, and less of the link to
+  them once they get busy.
+- **A run started while others download measures what they leave.** Its cap is
+  a share of that, on top of theirs: give it a smaller share than runs started
+  together.
 - **A download is cut only when no data comes at all.** A server sending a
   few bytes now and then, each within 60 s, keeps a download going however
   slow it is: there is no minimum speed.
