@@ -28,14 +28,15 @@ use futures::stream::StreamExt;
 
 use cc_extract::inline_favicon::save_images;
 use cc_extract::plan::LeftOut;
+use cc_extract::ramp;
 use cc_extract::store::{
     DEFAULT_SOCKET, FailureRecord, GIVE_UP_AFTER, PASSWORD_VARIABLE, RunId, Store, StoreResult,
     artifact_count, load_failures, load_processed, record_failure, save_then_mark,
 };
 use cc_extract::{
     ArchivePath, ArtifactKind, Extractor, FaviconExtractor, Findings, Format, FormatSet,
-    HttpClient, InlineFaviconExtractor, KvrocksStore, OnionEngine, OnionExtractor, ParseError,
-    Plan, READ_TIMEOUT, Shard, StoreAddress, Transport, download_archive,
+    HttpClient, InlineFaviconExtractor, Jobs, KvrocksStore, OnionEngine, OnionExtractor,
+    ParseError, Plan, READ_TIMEOUT, Shard, StoreAddress, Transport, download_archive,
     download_archive_to_memory, download_failure_repeats, download_path, parse_archive, spawn_each,
 };
 
@@ -59,7 +60,7 @@ use cc_extract::{
 enum TransportChoice {
     /// Download to download/, stream-decompress from the file
     Disk,
-    /// Download into RAM, stream-decompress from there (no disk I/O; a job holds its Shard's Archives)
+    /// Download into RAM, stream-decompress from there (no disk I/O; a Job holds its Shard's Archives)
     Memory,
     /// Download to download/, decompress to a temporary file, memory-map it
     Mmap,
@@ -324,7 +325,11 @@ struct Config {
     #[arg(short, long, default_value_t = 0)]
     offset: usize,
 
-    /// Number of concurrent download+parse tasks (default: number of CPU cores)
+    /// Number of Jobs, Shards downloaded and parsed at once (default: number of CPU cores)
+    ///
+    /// Lowered to 2x the CPU cores, and with --transport memory to the
+    /// Jobs whose Archives fit in memory (see --max-memory). With
+    /// --bandwidth-share, the most Jobs the Ramp may reach.
     //
     // The default is counted when the program starts, so `--help` would
     // show this machine's count: on a cluster, the login node's rather than
@@ -377,7 +382,7 @@ struct Config {
 
     /// Most RAM this process's in-memory downloads may hold, in GB of 2^30 bytes (default: the available RAM)
     ///
-    /// With --transport memory, jobs are capped so that each one's Archives
+    /// With --transport memory, Jobs are capped so that each one's Archives
     /// fit in the smaller of the available RAM and this amount. Processes
     /// sharing a machine each see all of its available RAM: give each one
     /// its share. Fractions are allowed (0.5). No effect with the other
@@ -387,6 +392,39 @@ struct Config {
     // to refuse a number that is no amount of memory (exit status 2).
     #[arg(long, value_name = "GB", value_parser = parse_gigabytes)]
     max_memory: Option<f64>,
+
+    /// Start with a Ramp of Jobs measuring the download rate, then cap all downloads at PERCENT of the highest rate seen (75 if given alone)
+    ///
+    /// The run starts with one Job, and adds one every 5 s while each
+    /// raises the total download rate, until --jobs (after the caps above),
+    /// no Shard left to start, a Job raising it by less than 10 %, or a
+    /// download failing with 2 Jobs or more (5xx, 408, 429, a timeout, a
+    /// connection error, a body cut short): such a Job is dropped again.
+    /// All downloads together then stay under the Bandwidth cap, PERCENT of
+    /// the highest rate seen, to the end of the run, with the fewest Jobs
+    /// that reached it plus one. Runs started together each measure their
+    /// part of the link, together about PERCENT of it; a run started while
+    /// others download measures only what they leave: give it a smaller
+    /// share. The value follows an = sign (--bandwidth-share=50). Without
+    /// this option, no Ramp and no cap.
+    //
+    // ## An option with an optional value
+    //
+    // `num_args = 0..=1` lets the flag come with a value or without one;
+    // `default_missing_value` is the value it takes without one. Absent, it
+    // is `None`. `require_equals` reads a value only after `=`: otherwise
+    // `--bandwidth-share paths.gz` would take the paths file as the share.
+    // `value_parser!(u8).range(1..=100)` refuses any other value, as an
+    // invalid one (exit status 2).
+    #[arg(
+        long,
+        value_name = "PERCENT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "75",
+        value_parser = clap::value_parser!(u8).range(1..=100)
+    )]
+    bandwidth_share: Option<u8>,
 
     /// Search used to find .onion addresses
     #[arg(long, value_enum, default_value_t = OnionEngine::Memchr)]
@@ -757,14 +795,24 @@ struct Tally {
     parse_time: Duration,
 }
 
+/// What the summary says of the download rate, with `--bandwidth-share`.
+enum DownloadRate {
+    /// The run ended before its Ramp did: no cap was set.
+    DuringRamp,
+    /// The bytes per second all downloads received on average after the
+    /// Ramp, and the Bandwidth cap it set, if any.
+    AfterRamp { average: f64, cap: Option<f64> },
+}
+
 /// Print the summary, and return the run's exit status: `EXIT_UNDONE` if
 /// some Shard failed, else `EXIT_GIVEN_UP` if some pair of the Slice is
-/// given up, else 0.
+/// given up, else 0. `download_rate` is `None` without `--bandwidth-share`.
 async fn finish(
     store: &mut impl Store,
     kinds: &[ArtifactKind],
     tally: Tally,
     given_up: &BTreeMap<String, GivenUp>,
+    download_rate: Option<DownloadRate>,
 ) -> ExitCode {
     eprintln!(
         "\nSummary: {} processed, {} skipped, {} failed, {} given up, new: {}",
@@ -782,6 +830,20 @@ async fn finish(
             "Avg per Shard: {:.1}s download, {:.1}s parsing",
             avg_dl, avg_parse
         );
+    }
+    match download_rate {
+        Some(DownloadRate::AfterRamp { average, cap }) => eprintln!(
+            "Download rate after the Ramp: {:.1} MB/s on average ({})",
+            average / 1_048_576.0,
+            match cap {
+                Some(cap) => format!("Bandwidth cap: {:.1} MB/s", cap / 1_048_576.0),
+                None => "no Bandwidth cap".to_string(),
+            }
+        ),
+        Some(DownloadRate::DuringRamp) => {
+            eprintln!("Download rate: the run ended during the Ramp, no Bandwidth cap set")
+        }
+        None => {}
     }
     if !given_up.is_empty() {
         eprintln!(
@@ -891,9 +953,13 @@ async fn run_crawl(config: Config) -> ExitCode {
         Some(gb) => format!(", max memory: {} GB", gb),
         None => String::new(),
     };
+    let share_display = match config.bandwidth_share {
+        Some(share) => format!(", bandwidth share: {} %", share),
+        None => String::new(),
+    };
     eprintln!(
         "Reading paths from '{}' (extract: {}{}, limit: {}{}, jobs: {}, delete after: {}, \
-         transport: {}{}, onion engine: {}{}{})",
+         transport: {}{}{}, onion engine: {}{}{})",
         input,
         kind_list(&kinds),
         formats_display,
@@ -903,6 +969,7 @@ async fn run_crawl(config: Config) -> ExitCode {
         config.delete,
         cli_name(&transport_choice),
         memory_display,
+        share_display,
         cli_name(&onion_engine),
         store_display,
         images_display
@@ -1109,7 +1176,7 @@ async fn run_crawl(config: Config) -> ExitCode {
 
     if work_items.is_empty() {
         eprintln!("No Shards to process.");
-        return finish(&mut store, &kinds, tally, &given_up).await;
+        return finish(&mut store, &kinds, tally, &given_up, None).await;
     }
 
     // --- Cap concurrent jobs based on available RAM (memory Transport only) ---
@@ -1169,11 +1236,30 @@ async fn run_crawl(config: Config) -> ExitCode {
         capped_jobs // Archives go to disk — no memory concern
     };
 
-    eprintln!(
-        "Processing {} Shard(s) with {} concurrent job(s)\n",
-        work_items.len(),
-        effective_jobs
-    );
+    // --- Jobs: fixed, or set by the Ramp ---
+    //
+    // `effective_jobs` is the most Jobs the run allows. Without
+    // `--bandwidth-share`, all of them run from the start to the end. With
+    // it, the run starts with one, and the Ramp (`ramp::run`, below) adds
+    // the others, up to that bound at most, then lowers them for the rest
+    // of the run.
+    let shard_count = work_items.len();
+    let jobs = match config.bandwidth_share {
+        Some(_) => {
+            eprintln!(
+                "Processing {} Shard(s) with 1 to {} concurrent Job(s), as the Ramp sets them\n",
+                shard_count, effective_jobs
+            );
+            Jobs::new(1, effective_jobs)
+        }
+        None => {
+            eprintln!(
+                "Processing {} Shard(s) with {} concurrent job(s)\n",
+                shard_count, effective_jobs
+            );
+            Jobs::new(effective_jobs, effective_jobs)
+        }
+    };
 
     // --- Create a shared HTTP client ---
     //
@@ -1195,11 +1281,11 @@ async fn run_crawl(config: Config) -> ExitCode {
     // Archives.
     //
     // `spawn_each(futures, jobs)` is the concurrency controller:
-    // - It runs up to `jobs` futures at once, each in a Tokio task of its own
+    // - It runs each future as a Job, in a Tokio task of its own, as many at
+    //   once as `jobs` allows (a semaphore's permits, see `Jobs`)
     // - Results are yielded as soon as any future completes (not in order)
-    // - When one is taken, the next pending future starts
+    // - When a Job ends, the next pending future starts
     //
-    // This gives us bounded concurrency without manual semaphore management.
     // "Unordered" means faster Shards finish first — we don't block
     // waiting for a slow download just because it started earlier. A
     // spawned future must own everything it uses: `async move` moves the
@@ -1363,7 +1449,16 @@ async fn run_crawl(config: Config) -> ExitCode {
             }
         },
     );
-    let shard_stream = spawn_each(shard_futures, effective_jobs);
+    let shard_stream = spawn_each(shard_futures, jobs.clone());
+
+    // --- The Ramp, alongside the Jobs ---
+    //
+    // In a task of its own, so it measures its steps on time whatever this
+    // task is doing (writing a Shard to the store, say). Its handle's
+    // output is how the Ramp ended, read for the summary.
+    let ramp = config
+        .bandwidth_share
+        .map(|share| tokio::spawn(ramp::run(client.clone(), jobs.clone(), shard_count, share)));
 
     // --- Collect results back on the main task ---
     //
@@ -1540,7 +1635,26 @@ async fn run_crawl(config: Config) -> ExitCode {
         eprintln!();
     }
 
-    finish(&mut store, &kinds, tally, &given_up).await
+    // The Shards may all be done before the Ramp stops: it is cancelled
+    // then, and its handle returns that instead of how the Ramp ended. A
+    // panic in it is resumed here, as `spawn_each` resumes a Job's.
+    let download_rate = match ramp {
+        Some(ramp) => {
+            ramp.abort();
+            Some(match ramp.await {
+                Ok(end) => DownloadRate::AfterRamp {
+                    average: (client.bytes_received() - end.received) as f64
+                        / end.ended.elapsed().as_secs_f64(),
+                    cap: end.settled.cap,
+                },
+                Err(err) if err.is_panic() => panic::resume_unwind(err.into_panic()),
+                Err(_) => DownloadRate::DuringRamp,
+            })
+        }
+        None => None,
+    };
+
+    finish(&mut store, &kinds, tally, &given_up, download_rate).await
 }
 
 #[cfg(test)]
@@ -1592,6 +1706,50 @@ mod tests {
             memory_jobs(8, GB, Some(0), None),
             (1, Some(MemoryLimit::Available(0)))
         );
+    }
+
+    /// `cc-extract <args>`, as parsed.
+    fn parse(args: &[&str]) -> Result<Config, clap::Error> {
+        Config::try_parse_from(["cc-extract"].iter().chain(args))
+    }
+
+    #[test]
+    fn bandwidth_share_is_off_unless_given() {
+        assert_eq!(parse(&["paths.gz"]).unwrap().bandwidth_share, None);
+    }
+
+    #[test]
+    fn bandwidth_share_given_alone_is_75_percent() {
+        assert_eq!(
+            parse(&["paths.gz", "--bandwidth-share"])
+                .unwrap()
+                .bandwidth_share,
+            Some(75)
+        );
+    }
+
+    #[test]
+    fn bandwidth_share_takes_a_percent_after_an_equals_sign() {
+        let config = parse(&["--bandwidth-share=50", "paths.gz"]).unwrap();
+        assert_eq!(config.bandwidth_share, Some(50));
+    }
+
+    /// The `=` is required: the word after the flag is never taken as its
+    /// value, so the paths file stays the paths file.
+    #[test]
+    fn bandwidth_share_never_takes_the_paths_file_as_its_value() {
+        let config = parse(&["--bandwidth-share", "paths.gz"]).unwrap();
+        assert_eq!(config.bandwidth_share, Some(75));
+        assert_eq!(config.input, "paths.gz");
+    }
+
+    #[test]
+    fn bandwidth_share_outside_1_to_100_is_an_invalid_value() {
+        for refused in ["=0", "=101", "=abc", "=-5", "=75.5"] {
+            let args = [&format!("--bandwidth-share{refused}"), "paths.gz"];
+            let error = parse(&args).err().expect(refused);
+            assert_eq!(error.exit_code(), 2, "{refused}");
+        }
     }
 
     #[test]

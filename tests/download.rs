@@ -13,6 +13,11 @@
 // from a server of their own on 127.0.0.1. So does the one checking that a
 // download in flight goes on while the crawl writes a finished Shard
 // (`spawn_each`).
+//
+// Under a Bandwidth cap, a download arrives whole, no faster than the cap,
+// and is never paced into its read timeout. Every download counts its
+// bytes, and the failures that may say too many downloads run at once:
+// what the Ramp measures.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -21,8 +26,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cc_extract::bandwidth::CATCH_UP;
 use cc_extract::{
-    HttpClient, download_failure_repeats, download_to, download_to_memory, save_archive, spawn_each,
+    HttpClient, Jobs, download_failure_repeats, download_to, download_to_memory, save_archive,
+    spawn_each,
 };
 use futures::stream::{self, StreamExt};
 use tokio::time::timeout;
@@ -42,6 +49,15 @@ const MARGIN: Duration = Duration::from_secs(2);
 /// together longer.
 const SLOW_CHUNKS: u32 = 8;
 const SLOW_GAP: Duration = Duration::from_millis(100);
+
+/// A capped download's body: 100,000 bytes, under a cap of 200,000 bytes
+/// per second, take half a second.
+const CAPPED_BODY: usize = 100_000;
+const CAP: f64 = 200_000.0;
+
+/// The read timeout of the client of a capped download: long enough for
+/// the cap to hold it back, each wait lasting at most a tenth of it.
+const CAPPED_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An empty `download/` directory of its own for `test_name`, inside
 /// Cargo's scratch directory for integration tests.
@@ -111,6 +127,31 @@ fn answer(status: &'static str) -> impl FnOnce(TcpStream) + Send + 'static {
     move |mut stream| {
         let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
     }
+}
+
+/// Announce `body`'s length, and send it whole at once: only the client
+/// sets the pace.
+fn send(body: Vec<u8>) -> impl FnOnce(TcpStream) + Send + 'static {
+    move |mut stream| {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(&body);
+    }
+}
+
+/// The body of a capped download: bytes that are not all alike, so one
+/// out of place shows.
+fn capped_body() -> Vec<u8> {
+    (0..CAPPED_BODY).map(|index| (index % 251) as u8).collect()
+}
+
+/// How long `CAPPED_BODY` bytes take at `CAP`, but for the time a cap
+/// unused before the download makes up for.
+fn capped_duration() -> Duration {
+    Duration::from_secs_f64(CAPPED_BODY as f64 / CAP) - CATCH_UP
 }
 
 /// The chunks of a slow download's body.
@@ -288,7 +329,7 @@ async fn a_download_in_flight_goes_on_while_the_finished_are_taken_slowly() {
             }
         }
     };
-    let mut finished = spawn_each([Some(url), None].map(job), 2);
+    let mut finished = spawn_each([Some(url), None].map(job), Jobs::new(2, 2));
 
     let first = timeout(MARGIN, finished.next()).await.unwrap().unwrap();
     assert!(
@@ -345,4 +386,107 @@ async fn only_download_failures_that_repeat_count() {
         .await
         .expect("the stalled download hung");
     assert!(!download_failure_repeats(&*stalled.unwrap_err()));
+}
+
+#[tokio::test]
+async fn a_capped_download_arrives_whole_no_faster_than_the_cap() {
+    let dir = download_dir("a_capped_download_arrives_whole_no_faster_than_the_cap");
+    let url = serve_once(send(capped_body()));
+    let client = HttpClient::new(CAPPED_READ_TIMEOUT).unwrap();
+    client.cap_bandwidth(CAP);
+
+    let started = Instant::now();
+    let local_path = dir.join(ARCHIVE_NAME);
+    let download = download_to(&client, &url, &local_path);
+    timeout(capped_duration() + MARGIN, download)
+        .await
+        .expect("the capped download hung")
+        .unwrap();
+
+    assert!(
+        started.elapsed() >= capped_duration(),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(fs::read(&local_path).unwrap(), capped_body());
+}
+
+#[tokio::test]
+async fn a_capped_download_to_memory_arrives_whole_no_faster_than_the_cap() {
+    let url = serve_once(send(capped_body()));
+    let client = HttpClient::new(CAPPED_READ_TIMEOUT).unwrap();
+    client.cap_bandwidth(CAP);
+
+    let started = Instant::now();
+    let downloaded = timeout(
+        capped_duration() + MARGIN,
+        download_to_memory(&client, &url),
+    )
+    .await
+    .expect("the capped download hung")
+    .unwrap();
+
+    assert!(
+        started.elapsed() >= capped_duration(),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(downloaded, capped_body());
+}
+
+/// 1,000 bytes per second would hold the 100,000 bytes for 100 s, far past
+/// the 0.5 s read timeout: the download goes faster than the cap instead
+/// of failing.
+#[tokio::test]
+async fn a_cap_too_low_to_hold_within_the_read_timeout_is_exceeded() {
+    let url = serve_once(send(capped_body()));
+    let client = HttpClient::new(READ_TIMEOUT).unwrap();
+    client.cap_bandwidth(1_000.0);
+
+    let downloaded = timeout(MARGIN, download_to_memory(&client, &url))
+        .await
+        .expect("the capped download hung")
+        .unwrap();
+
+    assert_eq!(downloaded, capped_body());
+}
+
+/// The Ramp reads, from the client every download goes through, the bytes
+/// received and the failures that may say too many downloads run at once:
+/// 503, a body cut short, a stall. Not a 404, which says nothing of how
+/// many run.
+#[tokio::test]
+async fn downloads_count_their_bytes_and_their_failures_that_may_say_too_many() {
+    let dir = download_dir("downloads_count_their_bytes_and_their_failures_that_may_say_too_many");
+    let client = HttpClient::new(READ_TIMEOUT).unwrap();
+
+    let url = serve_once(send(capped_body()));
+    download_to(&client, &url, &dir.join(ARCHIVE_NAME))
+        .await
+        .unwrap();
+    let url = serve_once(send(capped_body()));
+    download_to_memory(&client, &url).await.unwrap();
+    assert_eq!(client.bytes_received(), 2 * CAPPED_BODY as u64);
+    assert_eq!(client.overload_failures(), 0);
+
+    let url = serve_once(answer("404 Not Found"));
+    download_to_memory(&client, &url).await.unwrap_err();
+    assert_eq!(client.overload_failures(), 0, "404");
+
+    let url = serve_once(answer("503 Service Unavailable"));
+    download_to_memory(&client, &url).await.unwrap_err();
+    assert_eq!(client.overload_failures(), 1, "503");
+
+    let url = serve_once(cut_off);
+    download_to(&client, &url, &dir.join("cut-off.warc.gz"))
+        .await
+        .unwrap_err();
+    assert_eq!(client.overload_failures(), 2, "cut off");
+
+    let url = serve_once(stall);
+    timeout(READ_TIMEOUT + MARGIN, download_to_memory(&client, &url))
+        .await
+        .expect("the stalled download hung")
+        .unwrap_err();
+    assert_eq!(client.overload_failures(), 3, "stalled");
 }
