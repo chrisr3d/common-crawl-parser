@@ -19,6 +19,10 @@ the most of it, and writes what it finds to a kvrocks store (see section 9):
   identified by its SHA-256, with its media type, its SHA-1, MD5 and Shodan
   hash, and the pages that embed it; with `--save-images`, the image itself, on
   disk.
+- `tracking-id`: every identifier of an analytics or advertising account a page
+  carries, with the pages that carry it.
+- `cryptocurrency`: every cryptocurrency address whose checksum is right, with
+  its currency and the pages it appeared on.
 
 `-e` / `--extract` picks the kinds (default `onion,favicon`). All requested kinds
 are extracted in the same pass over each Archive.
@@ -81,6 +85,8 @@ listed from the one that finds the most to the one that finds the least:
 | `onion` | WARC, then WAT + WET | on |
 | `favicon` | WARC, then WAT | on |
 | `inline-favicon` | WARC | off |
+| `tracking-id` | WARC, then WAT | off |
+| `cryptocurrency` | WARC, then WAT + WET | off |
 
 For each Shard, every kind still to do for it reads the first of its
 combinations made of Formats the Shard's Dataset publishes. The Shard's Plan
@@ -112,6 +118,9 @@ Formats, and a forced Format no kind reads is not downloaded.
 | `wat,wet` | WAT + WET (~240 MB) | WAT (~170 MB) | rejected |
 | `warc,wat` | WARC | WARC: WAT is not downloaded | WARC |
 | `wat` | rejected | WAT | rejected |
+
+`cryptocurrency` reads what `onion` reads, and `tracking-id` what `favicon`
+reads.
 
 A kind reading several Archives gets the union of what each one gave: Sightings
 are not joined record by record. A (Shard, kind) pair is done only when every
@@ -706,8 +715,10 @@ opened again: the write that finds it gone fails, leaving its pair undone
 | `failures` | set | `<archive> <run>`, one per failure counted on an Archive |
 | `failures:<archive>` | hash | `<run>`: the error message of each run that counted a failure on the Archive |
 
-`<artifact>` is the onion address, the favicon URL, or the inline favicon's
-SHA-256. A Page's `<id>` is the first 16 bytes of the SHA-256 of
+`<artifact>` is the onion address, the favicon URL, the inline favicon's
+SHA-256, the tracking identifier, or the cryptocurrency address after its
+currency: `cryptocurrency:bitcoin:<address>`, where the kind ends at the first
+`:` and the currency at the second. A Page's `<id>` is the first 16 bytes of the SHA-256 of
 `"<shard> <page_url>"`, in lowercase hex: computed from the Page alone, so a
 Shard written again gives the same keys, and each set lists 32 characters per
 Page rather than its URL. One Sighting is one Page in an Artifact's set: the
@@ -864,7 +875,7 @@ own machine can reach.
 | `-o`, `--offset N` | 0 | Skip the first N paths |
 | `-j`, `--jobs N` | CPU cores | Jobs: Shards in flight at once (capped, and with `--bandwidth-share` set by the Ramp, see section 8) |
 | `-d`, `--delete` | off | Delete each Shard's Archives from `download/` once parsed (not with `-t memory`) |
-| `-e`, `--extract K,...` | `onion,favicon` | Artifact kinds: `onion`, `favicon`, `inline-favicon` |
+| `-e`, `--extract K,...` | `onion,favicon` | Artifact kinds: `onion`, `favicon`, `inline-favicon`, `tracking-id`, `cryptocurrency` |
 | `--formats F,...` | per kind, those finding the most (WARC) | Force the Formats a run may download: `warc`, `wat`, `wet` (section 2) |
 | `-t`, `--transport T` | `disk` | `disk`, `memory` or `mmap` |
 | `--max-memory GB` | available RAM | With `-t memory`, the most RAM the process's downloads may hold, in GB of 2^30 bytes (section 8) |
@@ -893,6 +904,75 @@ wins over 4: a run with both retryable and given-up pairs left exits with 3.
 Paths file lines the run can't use (not a Common Crawl path, or one whose other
 Formats' paths can't be derived) are reported and skipped: they are no Shard
 to retry, and leave the exit status at 0.
+
+## 12. Tracking identifiers
+
+Code: `src/tracking_search.rs`, `TrackingIdExtractor` in `src/extractor.rs`.
+
+Requested with `-e tracking-id` (not in the default list). Analytics,
+tag-management and advertising services give each customer an identifier that
+the customer's pages carry: two sites with the same one often belong together
+(a lead, not a proof: see Known limitations).
+
+**What matches.**
+
+| Identifier | Service |
+|---|---|
+| `GTM-[A-Z0-9]{6,8}` | Google Tag Manager container |
+| `G-[A-Z0-9]{10}` | Google Analytics 4 measurement ID |
+| `UA-[0-9]{4,10}-[0-9]{1,4}` | Universal Analytics property (until 2023) |
+| `AW-[0-9]{9,11}` | Google Ads account |
+| `ca-pub-[0-9]{16}` | Google AdSense publisher |
+
+A match counts only when neither the byte before it nor the byte after it is an
+ASCII letter, a digit or `-`: nothing is found in `XUA-1234-1`, `UA-1234-1-beta`
+or a longer token. There is no checksum: a string of the same shape,
+such as a product code `G-` and ten capitals, is found too. The identifier is
+recorded as written, bare: its prefix names its service.
+
+**Where it looks.** Every page record, whatever its content type, but never the
+Page's own URL: a capture of `https://…/gtag/js?id=G-…` is a script served to
+the account's sites, not one of them.
+
+- WARC: the whole HTTP response, headers and body, and its decoded text when it
+  is in UTF-16 (section 5).
+- WAT: the raw JSON, less the Page's URL it repeats (`WARC-Target-URI`). It
+  lists the URLs of scripts and frames, but not the inline scripts: over 3
+  Shards of CC-MAIN-2026-34, it gave 33,419 Sightings where WARC gave 52,596
+  (64 %).
+- WET is not read: a page's text holds none of its own identifiers.
+
+## 13. Cryptocurrency addresses
+
+Code: `src/cryptocurrency_search.rs`, `CryptocurrencyExtractor` in
+`src/extractor.rs`.
+
+Requested with `-e cryptocurrency` (not in the default list). Pages are full of
+long words that look like addresses, so only an address whose checksum is
+verified is recorded, as `<currency>:<address>`:
+
+| Family | Currencies | Verified |
+|---|---|---|
+| Base58Check, 25 to 35 characters | `bitcoin` (`1…`, `3…`), `litecoin` (`L…`, `M…`), `dash` (`X…`, `7…`), `tron` (`T…`), by the version byte (0x00 and 0x05, 0x30 and 0x32, 0x4C and 0x10, 0x41); any other version is dropped | The last 4 of the 25 bytes are the first 4 of `SHA-256(SHA-256(the 21 others))` |
+| Bech32, Bech32m | `bitcoin` (`bc1…`), `litecoin` (`ltc1…`) | The checksum (Bech32 for witness version 0, Bech32m for 1 to 16), and a witness program of a length its version allows |
+| `0x` and 40 hex digits | `ethereum` | The case of the letters (EIP-55, Keccak-256) |
+
+An address must be a whole word: one with an ASCII letter or digit touching it
+is not found. Bech32 is found all in lower or all in upper case, and recorded in
+lower case; the others are recorded as written, their case being part of the
+address or of its checksum. An ethereum address all in one case carries no
+checksum and is not recorded.
+
+**Where it looks.** As `tracking-id`, the Page's own URL left out too, plus the
+text of WET. WAT holds the addresses in links, link texts, `<meta>` contents and
+HTTP headers, WET those in the visible text; only WARC holds those in inline
+scripts, attribute values and comments. Over the same 3 Shards, WARC gave 150
+Sightings and WAT + WET 40: they kept 19 of the 23 bitcoin ones, and 13 of the
+111 ethereum ones, which pages mostly hold in their scripts.
+
+One pass over the bytes finds the three families. It looks at the words of 14 to
+75 letters and digits, and reads few of the other bytes: fourteen bytes at a
+time, from the last one back, up to the first that is no letter or digit.
 
 ## Known limitations
 
@@ -933,6 +1013,21 @@ Behaviour that is surprising or incomplete today, roughly in order of impact.
 - **Onion Sightings keep no context.** The store records which page mentioned
   the address, not where on the page or in what role (link, header, plain
   text).
+- **Tracking identifiers added at run time are absent.** A tag manager loads
+  others in the browser; Common Crawl runs no script, so the page holds the
+  `GTM-` container and not what it brings. A copied page copies its
+  identifiers, and one shared by thousands of sites belongs to a template or an
+  agency: a shared identifier is a lead, not a proof.
+- **Some cryptocurrency addresses read as another currency, or are missed.**
+  - Litecoin's old `3…` addresses and bitcoin-cash's legacy ones are the same
+    strings as bitcoin addresses, and are recorded as `bitcoin`.
+  - Ethereum addresses are those of its contracts too, tokens included, and of
+    the chains sharing its format: price pages list hundreds. All in one case,
+    they are missed.
+  - Monero, zcash, ripple and bitcoin-cash's own format are not searched.
+- **An identifier or address right after an escape is missed.** In
+  `\nGTM-…` (a script's string, or WAT's JSON) or `%3AGTM-…` (an encoded URL),
+  the escape's last letter or digit touches it, and reads as part of it.
 - **The WARC favicon scanner reads only the tags it needs.**
   - Start tags other than `<link>`, `<meta>`, `<base>` and the text-only
     elements are passed over at their `<`, their attributes unread. Markup

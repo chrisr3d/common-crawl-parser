@@ -1744,3 +1744,79 @@ positional argument. `value_parser!(u8).range(1..=100)` refuses other values wit
 **Slice patterns**
 `match steps { [.., previous, latest] => ..., _ => ... }` matches a slice of 2 elements or
 more, binding the last two; `..` stands for any number before them.
+
+## Step 37: The `tracking-id` and `cryptocurrency` Artifact Kinds
+
+### What we built
+
+Two kinds asked for by threat analysts, on request only (`-e tracking-id,cryptocurrency`; the
+default stays `onion,favicon`): the accounts a page reports its visits to, which link the sites
+sharing one, and the cryptocurrency addresses it shows. Each is one `ArtifactKind`
+variant, one Format requirement and one `Extractor`; the parsing loop, the planner and the
+store's code didn't change.
+
+- **Tracking identifiers** (`src/tracking_search.rs`): one regex of five shapes (`GTM-`, `G-`,
+  `UA-`, `AW-`, `ca-pub-`), then a look at the byte on each side of the match: a letter, a digit
+  or `-` there makes it a longer word (`XUA-1234-1`).
+- **Cryptocurrency addresses** (`src/cryptocurrency_search.rs`): Base58Check (bitcoin, litecoin,
+  dash, tron), Bech32 and Bech32m (bitcoin, litecoin) and ethereum's EIP-55, each written out in
+  the crate. Only an address whose checksum is right is kept, as `<currency>:<address>`: shape
+  alone matched 96,983 strings in one news Archive, one of them an address.
+- **Where both look** (`search_content` in `src/extractor.rs`): the whole response, decoded too
+  when in UTF-16, WAT's JSON, and WET's text for `cryptocurrency`; never the Page's own URL,
+  which names the account of the sites loading a script, not of the one serving it. WAT's JSON
+  repeats that URL: `WatMetadata::json_around_page_url` leaves it out.
+- **Tests**: the test vectors of BIP-173, BIP-350 and EIP-55 and published addresses of each
+  currency, each altered one character at a time; both kinds on Records of each Format and on
+  every Transport (`tests/tracking_and_cryptocurrency.rs`), and in the characterization fixture;
+  both added to a Shard already done for `onion`, in the store (`tests/crawl_cli.rs`).
+
+Measured on 3 Shards of CC-MAIN-2026-34. The WARC counts were read back from the store after a
+run (~0.5 s per Shard to write both kinds); the WAT + WET ones come from the parser alone:
+
+| Shard | Kind | WARC: Artifacts, Sightings | WAT (+ WET): Artifacts, Sightings |
+|---|---|---|---|
+| `…20260807101845…-00000` | `tracking-id` | 15,401, 17,683 | 10,112, 11,371 |
+| | `cryptocurrency` | 92, 95 | 19, 21 |
+| `…20260812074805…-00000` | `tracking-id` | 15,184, 17,301 | 9,747, 10,945 |
+| | `cryptocurrency` | 21, 23 | 11, 12 |
+| `…20260817095816…-00000` | `tracking-id` | 15,526, 17,612 | 9,933, 11,103 |
+| | `cryptocurrency` | 29, 32 | 7, 7 |
+
+Parsing the second Shard's WARC (release, best of 3) took 5.4 s for `onion,favicon`, 5.8 s with
+`tracking-id` added and 7.4 s with `cryptocurrency` added. The address search first made one pass
+per family, 1.55 s per GiB of decompressed records; one pass for the three takes 0.68 s, the
+regex of `tracking-id` 0.08 s. A regex was not tried for addresses: with no literal to jump to, it
+would have to look at every byte.
+
+### Rust concepts introduced
+
+**`regex` has no look-around**
+A pattern can't say "not preceded by a letter": no way is known to run look-behind and
+look-ahead in the time linear in the text that the crate promises. `Match::start` and `end` give the position, and the
+neighbours are read from the slice: `start.checked_sub(1)` and `haystack.get(end)` are `None`
+where there is none.
+
+**`const fn` and tables built by the compiler**
+`const BASE58_VALUES: [u8; 256] = value_table(b"123…")` runs `value_table` during compilation:
+the binary holds the finished table, and a mistake in it (an index out of bounds) is a compile
+error. Trait methods can't be called there yet, so no `for`: a `while` with an index. A block,
+`const X: T = { ... };`, does the same without a function.
+
+**Skipping through bytes from the end of a window**
+To find words of 14 characters or more, look at 14 bytes from the last one back: the first that
+is no letter or digit rules out all the starts before it. `rposition` searches a slice's
+iterator from its end; most bytes are never read. The idea is the Boyer-Moore algorithm's.
+
+**`std::iter::from_fn`**
+Makes an iterator of a closure returning `Option<T>`, its state in the variables it captures
+with `move`. `?` inside it ends the iteration.
+
+**`impl Fn` as a parameter**
+`search_content(record, search_addresses)` takes any function or closure of the shape
+`Fn(&[u8]) -> Vec<String>`: a plain function, or a closure borrowing the extractor's `Regex`.
+The compiler writes one copy per function given, and can inline the call.
+
+**`collect` into an `Option`**
+`iter.map(value_of).collect::<Option<Vec<_>>>()` gives `Some(vec)` if every item is `Some`, and
+stops at the first `None`: a word with one character outside the alphabet is no address.

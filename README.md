@@ -13,6 +13,8 @@ Common Crawl publishes petabytes of crawled web pages. Each Shard of a Crawl (on
 | `onion` (default) | `.onion` (Tor hidden service) addresses | WARC, then WAT + WET |
 | `favicon` (default) | Favicon URLs that HTML pages declare | WARC, then WAT |
 | `inline-favicon` | Favicon images that HTML pages embed as base64 `data:` URIs | WARC |
+| `tracking-id` | Identifiers of analytics and advertising accounts (`GTM-`, `G-`, `UA-`, `AW-`, `ca-pub-`) | WARC, then WAT |
+| `cryptocurrency` | Bitcoin, litecoin, dash, tron and ethereum addresses whose checksum is right | WARC, then WAT + WET |
 
 The words used here (Shard, Format, Archive, Artifact, Sighting, Plan, Job, Ramp, Bandwidth cap) are defined in [`GLOSSARY.md`](GLOSSARY.md).
 
@@ -34,6 +36,7 @@ The project was built incrementally and now features the following:
 12. **Incremental extraction** — Pick Artifact kinds with `-e`; a later run adds kinds without redoing the ones already done
 13. **Format planning** — Per Shard, each requested kind reads the Formats that find the most of it: WARC (~1 GB). `--formats` forces smaller ones: with `wat,wet` (~240 MB), `onion` reads WAT + WET and `favicon` WAT, finding a little less. An Archive given up sends each kind reading it to its next Formats
 14. **HPC batch mode** — Split a Crawl across processes with `--offset` and `--limit`, each covering its own Slice of the paths file, all writing to one store; running the same command again retries only what its Slice left undone, and an Archive failing the same way on 3 runs is given up instead of retried forever. Across several nodes, every node writes to one store over TCP (the SLURM example in [`examples/slurm/`](examples/slurm/))
+15. **Tracking identifiers and cryptocurrency addresses** — On request (`-e tracking-id,cryptocurrency`), find the analytics and advertising accounts a page reports to, and the cryptocurrency addresses it shows; an address is recorded only once its checksum is verified
 
 Additional features:
 
@@ -48,6 +51,7 @@ Each step introduces new Rust fundamentals:
 - Error handling with `Result` and `Option`
 - Buffered I/O and iterators
 - Pattern matching, and exhaustive `match` as a table the compiler checks
+- Lookup tables computed at compile time (`const fn`)
 - Adding and using external crates
 - Async programming with `tokio`
 - Regex and string processing
@@ -91,6 +95,7 @@ cargo run -- warc.paths -e onion               # extract onions only (default: o
 cargo run -- warc.paths -e onion,favicon       # later: adds favicons, skips the onion work done
 cargo run -- warc.paths -e onion,inline-favicon  # onions and inline favicons, from the same WARC
 cargo run -- warc.paths -e inline-favicon --save-images images  # also write each image to images/
+cargo run -- warc.paths -e tracking-id,cryptocurrency  # account identifiers and cryptocurrency addresses
 cargo run -- wat.paths.gz                      # any Format's paths file: Shards are the same
 cargo run -- warc.paths --formats wat,wet      # smaller Formats: a quarter of the download, fewer onions
 cargo run -- warc.paths -t disk                # parse from the downloaded file (default)
@@ -159,6 +164,8 @@ Formats made of them, and a forced Format no kind reads is not downloaded:
 | `wat,wet` | WAT + WET | WAT | ~240 MB (~170 MB for `favicon` alone) |
 | `warc,wat` | WARC | WARC | ~1 GB: no kind reads WAT |
 
+`cryptocurrency` reads the same Formats as `onion`, and `tracking-id` the same as `favicon`.
+
 A forced set that can't serve a requested kind is rejected at startup (`cannot extract favicon
 from wet: it needs warc or wat`); `inline-favicon` needs WARC. What each Format finds and misses:
 see [`FEATURES.md`](documentation/FEATURES.md#known-limitations).
@@ -221,9 +228,10 @@ suffix, such as `.warc.gz`). Kinds are named as on the command line:
 | `failures` | set | `<archive> <run>`, one per failure counted on an Archive (its file name) |
 | `failures:<archive>` | hash | the error message of each run that counted a failure on the Archive |
 
-An `<artifact>` is a `.onion` address, a favicon URL, or the SHA-256 of an inline favicon (the
+An `<artifact>` is a `.onion` address, a favicon URL, the SHA-256 of an inline favicon (the
 store keeps no image bytes: `--save-images <dir>` writes each image to
-`<dir>/<first two hex digits of its SHA-256>/<SHA-256>`). A Page's `<id>` is the first 16
+`<dir>/<first two hex digits of its SHA-256>/<SHA-256>`), a tracking identifier, or a
+cryptocurrency address after its currency (`cryptocurrency:bitcoin:<address>`). A Page's `<id>` is the first 16
 bytes of the SHA-256 of `"<shard> <page_url>"`, in hex. For instance:
 
 ```sh

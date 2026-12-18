@@ -35,20 +35,32 @@ _Avoid_: entry, item; record for a Page
 ### Extraction
 
 **Artifact kind**:
-A category of information that can be requested: `onion` (`.onion` address), `favicon` (favicon URL), `inline-favicon` (favicon image embedded in the page as a `data:` URI).
+A category of information that can be requested: `onion` (`.onion` address), `favicon` (favicon URL), `inline-favicon` (favicon image embedded in the page as a `data:` URI), `tracking-id` (identifier of an analytics or advertising account), `cryptocurrency` (cryptocurrency address whose checksum is right).
 _Avoid_: data point, feature, target, observable
 
 **Artifact**:
-One value of an Artifact kind found in a crawled page, such as one `.onion` address, one favicon URL, or one inline favicon image (identified by the SHA-256 of its bytes).
+One value of an Artifact kind found in a crawled page, such as one `.onion` address, one favicon URL, one inline favicon image (identified by the SHA-256 of its bytes), one tracking identifier (`GTM-AB12CD3`), or one cryptocurrency address, written after its currency (`bitcoin:<address>`).
 _Avoid_: match, result
 
 **Page**:
 One URL crawled in one Shard, with the date it was crawled; the same URL in another Shard is another Page.
 _Avoid_: item, document, record
 
+**Host**:
+The hostname of a Page's URL, in lower case, without scheme or port: `https://Example.com:8443/a` and `http://example.com/b` are on one Host.
+_Avoid_: domain, site, server
+
 **Sighting**:
-One occurrence of an Artifact: the Page it was seen on, which gives when that Page was crawled and the Shard it came from.
+One occurrence of an Artifact: a Page Sighting or a Host Sighting. Each Artifact kind has one of the two, never both.
 _Avoid_: source, occurrence
+
+**Page Sighting**:
+A Sighting of an Artifact found in a Page's content: the Page it was seen on, which gives when that Page was crawled and the Shard it came from.
+_Avoid_: page record
+
+**Host Sighting**:
+A Sighting of an Artifact describing the server rather than a Page's content (its address, its response headers): the Host that answered and the day it did. It keeps neither the Page nor the Shard.
+_Avoid_: observation, host record
 
 **Format requirement**:
 The Format combinations able to serve an Artifact kind, from the one that finds the most to the one that finds the least; for example `onion` is served by WARC alone or, finding less, by WAT and WET together.
