@@ -17,6 +17,8 @@ Common Crawl publishes petabytes of crawled web pages. Each Shard of a Crawl (on
 | `cryptocurrency` | Bitcoin, litecoin, dash, tron and ethereum addresses whose checksum is right | WARC, then WAT + WET |
 | `server-banner` | Software a server names in its `Server` and `X-Powered-By` headers, per hostname and day | WARC, then WAT |
 | `cookie-name` | Names of the cookies a server sets, per hostname and day | WARC, then WAT |
+| `hhhash` | Hash of the names of a server's response headers, in order ([HHHash](https://github.com/adulau/HHHash)), per hostname and day | WARC, then WAT |
+| `ip-address` | IP address the crawler reached a server at, per hostname and day | WARC, then WAT |
 
 The words used here (Shard, Format, Archive, Artifact, Host, Sighting, Plan, Job, Ramp, Bandwidth cap) are defined in [`GLOSSARY.md`](GLOSSARY.md).
 
@@ -40,6 +42,7 @@ The project was built incrementally and now features the following:
 14. **HPC batch mode** — Split a Crawl across processes with `--offset` and `--limit`, each covering its own Slice of the paths file, all writing to one store; running the same command again retries only what its Slice left undone, and an Archive failing the same way on 3 runs is given up instead of retried forever. Across several nodes, every node writes to one store over TCP (the SLURM example in [`examples/slurm/`](examples/slurm/))
 15. **Tracking identifiers and cryptocurrency addresses** — On request (`-e tracking-id,cryptocurrency`), find the analytics and advertising accounts a page reports to, and the cryptocurrency addresses it shows; an address is recorded only once its checksum is verified
 16. **Server banners and cookie names** — On request (`-e server-banner,cookie-name`), record which hostnames answered with which `Server` and `X-Powered-By` values and set which cookies, and on which days
+17. **Header hashes and IP addresses** — On request (`-e hhhash,ip-address`), record the HHHash of each hostname's response headers, computed as AIL and Lookyloo do (AIL writes `hhh:1:` whatever the HTTP version), and the address each hostname was reached at (not in CC-NEWS)
 
 Additional features:
 
@@ -100,6 +103,7 @@ cargo run -- warc.paths -e onion,inline-favicon  # onions and inline favicons, f
 cargo run -- warc.paths -e inline-favicon --save-images images  # also write each image to images/
 cargo run -- warc.paths -e tracking-id,cryptocurrency  # account identifiers and cryptocurrency addresses
 cargo run -- wat.paths -e server-banner,cookie-name --formats wat  # what servers say of themselves, from the smaller WAT
+cargo run -- warc.paths -e hhhash,ip-address   # which servers answer alike, and at which address
 cargo run -- wat.paths.gz                      # any Format's paths file: Shards are the same
 cargo run -- warc.paths --formats wat,wet      # smaller Formats: a quarter of the download, fewer onions
 cargo run -- warc.paths -t disk                # parse from the downloaded file (default)
@@ -137,7 +141,7 @@ Options:
   -o, --offset <OFFSET>              Skip the first N paths in the file (for SLURM array partitioning) [default: 0]
   -j, --jobs <JOBS>                  Number of Jobs, Shards downloaded and parsed at once (default: number of CPU cores)
   -d, --delete                       Delete each Shard's Archives once parsed
-  -e, --extract <EXTRACT>            Artifact kinds to extract, comma-separated [default: onion,favicon] [possible values: onion, favicon, inline-favicon, tracking-id, cryptocurrency, server-banner, cookie-name]
+  -e, --extract <EXTRACT>            Artifact kinds to extract, comma-separated [default: onion,favicon] [possible values: onion, favicon, inline-favicon, tracking-id, cryptocurrency, server-banner, cookie-name, hhhash, ip-address]
       --formats <FORMATS>            Formats to download for every Shard, comma-separated (default: for each kind, those finding the most: WARC) [possible values: warc, wat, wet]
   -t, --transport <TRANSPORT>        How downloaded Archives reach the parser [default: disk] [possible values: disk, memory, mmap]
       --max-memory <GB>              Most RAM this process's in-memory downloads may hold, in GB of 2^30 bytes (default: the available RAM)
@@ -169,7 +173,7 @@ Formats made of them, and a forced Format no kind reads is not downloaded:
 | `warc,wat` | WARC | WARC | ~1 GB: no kind reads WAT |
 
 `cryptocurrency` reads the same Formats as `onion`, and `tracking-id`,
-`server-banner` and `cookie-name` the same as `favicon`.
+`server-banner`, `cookie-name`, `hhhash` and `ip-address` the same as `favicon`.
 
 A forced set that can't serve a requested kind is rejected at startup (`cannot extract favicon
 from wet: it needs warc or wat`); `inline-favicon` needs WARC. What each Format finds and misses:
@@ -220,7 +224,8 @@ Results go to a kvrocks store (the Redis protocol, kept on disk), written after 
 no results file is written. A kind found in pages has Page Sightings: each is one Page in an
 Artifact's set, the clearnet page where it was found, the crawl date, and the Shard (the Archive
 file name without its Format suffix, such as `.warc.gz`). A kind describing the server
-(`server-banner`, `cookie-name`) has Host Sightings: each is one Host (hostname) and one day.
+(`server-banner`, `cookie-name`, `hhhash`, `ip-address`) has Host Sightings: each is one Host
+(hostname) and one day.
 Kinds are named as on the command line:
 
 | Key | Type | Content |
@@ -241,8 +246,8 @@ An `<artifact>` is a `.onion` address, a favicon URL, the SHA-256 of an inline f
 store keeps no image bytes: `--save-images <dir>` writes each image to
 `<dir>/<first two hex digits of its SHA-256>/<SHA-256>`), a tracking identifier, a
 cryptocurrency address after its currency (`cryptocurrency:bitcoin:<address>`), a server banner
-after its header (`server-banner:server:nginx`), or a cookie name. A Page's `<id>` is the first 16
-bytes of the SHA-256 of `"<shard> <page_url>"`, in hex. For instance:
+after its header (`server-banner:server:nginx`), a cookie name, a hash of header names
+(`hhhash:hhh:2:<sha256>`), or an IP address. A Page's `<id>` is the first 16 bytes of the SHA-256 of `"<shard> <page_url>"`, in hex. For instance:
 
 ```sh
 redis-cli -s /tmp/kvrocks.sock SMEMBERS artifacts:onion       # every onion found
@@ -250,6 +255,7 @@ redis-cli -s /tmp/kvrocks.sock SMEMBERS onion:<address>       # the Pages it was
 redis-cli -s /tmp/kvrocks.sock HGETALL page:<id>              # one Page
 redis-cli -s /tmp/kvrocks.sock SMEMBERS mmh3:<value>          # the images with a Shodan hash
 redis-cli -s /tmp/kvrocks.sock SMEMBERS cookie-name:<name>    # the days and Hosts setting a cookie
+redis-cli -s /tmp/kvrocks.sock SMEMBERS host:<host>:ip-address  # the days and addresses of a Host
 ```
 
 Sighting metadata is extracted from WARC headers (`WARC-Target-URI`, `WARC-Date`) during

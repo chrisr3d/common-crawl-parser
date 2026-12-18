@@ -27,6 +27,10 @@ the most of it, and writes what it finds to a kvrocks store (see section 9):
   `X-Powered-By` headers, with the Hosts that answered so and the days.
 - `cookie-name`: the names of the cookies servers set, with the Hosts and the
   days.
+- `hhhash`: a hash of the names of each server's response headers, in order,
+  with the Hosts that answered so and the days.
+- `ip-address`: the address the crawler reached each server at, with the Hosts
+  and the days.
 
 `-e` / `--extract` picks the kinds (default `onion,favicon`). All requested kinds
 are extracted in the same pass over each Archive.
@@ -93,6 +97,8 @@ listed from the one that finds the most to the one that finds the least:
 | `cryptocurrency` | WARC, then WAT + WET | off |
 | `server-banner` | WARC, then WAT | off |
 | `cookie-name` | WARC, then WAT | off |
+| `hhhash` | WARC, then WAT | off |
+| `ip-address` | WARC, then WAT | off |
 
 For each Shard, every kind still to do for it reads the first of its
 combinations made of Formats the Shard's Dataset publishes. The Shard's Plan
@@ -125,8 +131,8 @@ Formats, and a forced Format no kind reads is not downloaded.
 | `warc,wat` | WARC | WARC: WAT is not downloaded | WARC |
 | `wat` | rejected | WAT | rejected |
 
-`cryptocurrency` reads what `onion` reads; `tracking-id`, `server-banner` and
-`cookie-name` what `favicon` reads.
+`cryptocurrency` reads what `onion` reads; `tracking-id`, `server-banner`,
+`cookie-name`, `hhhash` and `ip-address` what `favicon` reads.
 
 A kind reading several Archives gets the union of what each one gave: Sightings
 are not joined record by record. A (Shard, kind) pair is done only when every
@@ -215,7 +221,7 @@ allocating for them:
 
 | Format | Record read | What a page record gives the extractors |
 |---|---|---|
-| WARC | `response` | The record block, i.e. the whole HTTP response (status line, headers, body), with `WARC-Target-URI`, `WARC-Date` and `WARC-Identified-Payload-Type` |
+| WARC | `response` | The record block, i.e. the whole HTTP response (status line, headers, body), with `WARC-Target-URI`, `WARC-Date`, `WARC-Identified-Payload-Type`, `WARC-IP-Address` and every `WARC-Protocol` |
 | WAT | `metadata` | The record's JSON, and the `<base>`, `<link>` and `<meta>` tags ia-web-commons listed from the page's `<head>` |
 | WET | `conversion` | The page's visible text, with `WARC-Target-URI` and `WARC-Date` |
 
@@ -713,7 +719,8 @@ opened again: the write that finds it gone fails, leaving its pair undone
   `inline-favicon`, `tracking-id`, `cryptocurrency`): the Page, with its crawl
   date and Shard;
 - a *Host Sighting*, for what describes the server (`server-banner`,
-  `cookie-name`): the Host that answered, and the day (section 14).
+  `cookie-name`, `hhhash`, `ip-address`): the Host that answered, and the day
+  (section 14).
 
 **Keys.** Kinds are named as on the command line:
 
@@ -735,7 +742,8 @@ opened again: the write that finds it gone fails, leaving its pair undone
 SHA-256, the tracking identifier, the cryptocurrency address after its
 currency (`cryptocurrency:bitcoin:<address>`, where the kind ends at the first
 `:` and the currency at the second), the server banner after its header
-(`server-banner:server:nginx`, split the same way), or the cookie name. A Page's `<id>` is the first 16 bytes of the SHA-256 of
+(`server-banner:server:nginx`, split the same way), the cookie name, the hash of
+header names (`hhh:2:<sha256>`), or the IP address. A Page's `<id>` is the first 16 bytes of the SHA-256 of
 `"<shard> <page_url>"`, in lowercase hex: computed from the Page alone, so a
 Shard written again gives the same keys, and each set lists 32 characters per
 Page rather than its URL. One Page Sighting is one Page in an Artifact's set: the
@@ -892,7 +900,7 @@ own machine can reach.
 | `-o`, `--offset N` | 0 | Skip the first N paths |
 | `-j`, `--jobs N` | CPU cores | Jobs: Shards in flight at once (capped, and with `--bandwidth-share` set by the Ramp, see section 8) |
 | `-d`, `--delete` | off | Delete each Shard's Archives from `download/` once parsed (not with `-t memory`) |
-| `-e`, `--extract K,...` | `onion,favicon` | Artifact kinds: `onion`, `favicon`, `inline-favicon`, `tracking-id`, `cryptocurrency`, `server-banner`, `cookie-name` |
+| `-e`, `--extract K,...` | `onion,favicon` | Artifact kinds: `onion`, `favicon`, `inline-favicon`, `tracking-id`, `cryptocurrency`, `server-banner`, `cookie-name`, `hhhash`, `ip-address` |
 | `--formats F,...` | per kind, those finding the most (WARC) | Force the Formats a run may download: `warc`, `wat`, `wet` (section 2) |
 | `-t`, `--transport T` | `disk` | `disk`, `memory` or `mmap` |
 | `--max-memory GB` | available RAM | With `-t memory`, the most RAM the process's downloads may hold, in GB of 2^30 bytes (section 8) |
@@ -1050,6 +1058,82 @@ redis-cli -s /tmp/kvrocks.sock SMEMBERS "server-banner:server:<value>" | awk -v 
 redis-cli -s /tmp/kvrocks.sock SMEMBERS host:<host>:server-banner | sort
 ```
 
+## 15. Header hashes
+
+Code: `src/hhhash.rs`, `HhhashExtractor` in `src/extractor.rs`.
+
+Requested with `-e hhhash` (not in the default list). Servers running the same
+software, set up alike, send the same headers in the same order. An HHHash (HTTP
+Headers Hashing) is a hash of those names, so two Hosts sharing one answer
+alike, whatever the values:
+
+```text
+hhh:<version>:<SHA-256, in lower-case hex, of the header names joined by ":">
+```
+
+- The names are taken in order, as written: `Server` and `server` differ. A name
+  equal to the one just before it is skipped (several `Set-Cookie` in a row);
+  the same name further on counts.
+- `<version>` is the version of HTTP: `2` for HTTP/2, `1` for HTTP/1.0 and 1.1.
+  HTTP/2 has its names in lower case, so one server gives one hash per version.
+  It is read from the record's `WARC-Protocol` (`h2`, `http/1.1`), and from
+  the status line where there is none (CC-NEWS, CC-MAIN before mid-2024). The
+  status line can't be trusted otherwise: the crawler writes `HTTP/1.1` in it
+  for an HTTP/2 answer. Without a `WARC-Protocol`, such an answer is therefore
+  hashed as HTTP/1: `hhh:1:`, a last `Content-Length` the crawler added possibly
+  counted. Don't compare hashes across mid-2024.
+- Every response counts, whatever its content type. One without a header, or
+  whose version can't be told, gives nothing.
+
+**Comparing with AIL and Lookyloo.** The hex part is computed as theirs, and the
+version as Lookyloo's; AIL always writes `hhh:1:`. The names a server sends
+depend on what it is asked, though: hashes made by one crawler compare with one
+another, and with a browser's only where the server answers both alike.
+
+**What is removed before hashing.** The Archive holds each body decoded, so the
+crawler edits the headers describing it as it was sent. The names hashed are the
+server's, as far as can be told:
+
+| In the Archive | Hashed |
+|---|---|
+| `X-Crawler-<name>`: a `Content-Encoding`, `Transfer-Encoding` or `Content-Length` the crawler hid, in its place | `<name>`, its case kept |
+| `Content-Length` right after a hidden one: the decoded body's, added by the crawler | removed |
+| `Content-Length` last, in an HTTP/2 answer: added, as the server's names are in lower case | removed |
+| `Content-Length` last, when a `Transfer-Encoding` was hidden: added, as a body sent in chunks announces no length | removed |
+| `Content-Length` last, in any other answer | kept: nothing tells whether the server sent it |
+
+**From WAT.** WAT writes a header sent several times as one member, in the place
+of the first. When the others were further on, the order is lost and the hash is
+another one: over 3 Shards of CC-MAIN-2026-34, 13 % of the pages got another hash
+from WAT than from WARC. Compare hashes read from the same Format.
+
+## 16. IP addresses
+
+Code: `IpAddressExtractor` in `src/extractor.rs`.
+
+Requested with `-e ip-address` (not in the default list). The Artifact is the
+address the crawler connected to for a page, IPv4 or IPv6, which it notes in
+`WARC-IP-Address`. It is written in one form, so one address is one Artifact:
+`2001:DB8:0:0:0:0:0:1` is recorded as `2001:db8::1`. A value that is no address
+is dropped. WARC and WAT gave the same addresses, on the same pages, over
+3 Shards of CC-MAIN-2026-34.
+
+```sh
+# The Hosts reached at an address, by day.
+redis-cli -s /tmp/kvrocks.sock SMEMBERS ip-address:<address> | sort
+# The addresses of a Host over time.
+redis-cli -s /tmp/kvrocks.sock SMEMBERS host:<host>:ip-address | sort
+```
+
+**What it is not.** It is no DNS record: it says that a Host was reached at an
+address on a day, from where the crawler runs. The other addresses of the name,
+the aliases (CNAME) followed to get there and the time the answer was valid for
+(TTL) are not known.
+
+**CC-NEWS has none.** Its crawler writes `WARC-IP-Address` on the `request`
+Record only, which isn't read: the kind finds nothing, and the pair is marked
+done.
+
 ## Known limitations
 
 Behaviour that is surprising or incomplete today, roughly in order of impact.
@@ -1107,6 +1191,8 @@ Behaviour that is surprising or incomplete today, roughly in order of impact.
 - **A server's headers may not be the server's.** A content-delivery network
   or proxy in front of a site answers in its place: `server:cloudflare` says
   nothing of the machine behind it, and some cookies are the network's too.
+  `ip-address` then gives the network's address, shared by unrelated sites, and
+  `hhhash` holds the headers the network added.
   Many servers send no banner, and one can be edited: absent or false, it
   proves nothing about the software running.
 - **Host Sightings don't say how often.** One page or a thousand on a Host in a

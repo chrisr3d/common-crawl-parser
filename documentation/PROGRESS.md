@@ -1898,3 +1898,78 @@ its start: it matters for a banner seen on 3,800 Hosts of one Shard.
 **`str::get` with a range**
 `date.get(..10)` returns `None` when the text is shorter, or when byte 10 falls inside a character;
 `&date[..10]` panics.
+
+## Step 39: The `hhhash` and `ip-address` Artifact Kinds
+
+### What we built
+
+Two more kinds describing the server, on request only (`-e hhhash,ip-address`): a hash of the
+names of its response headers, in order, which servers set up alike share, and the address the
+crawler reached it at. Both are kept as Host Sightings, under the same keys as `server-banner`;
+the parsing loop, the planner and the store's code didn't change.
+
+- **Two more WARC headers** (`src/warc_parser.rs`): both record parsers keep `WARC-IP-Address` and
+  every `WARC-Protocol`, the one header Common Crawl repeats (`h2`, then `tls/1.3`). WAT has them
+  in its JSON, `WARC-Protocol` as a string when alone and an array otherwise.
+  `WarcRecord::as_slice` lends a streamed record as the slice parser gives one, so
+  `to_page_record` takes one type instead of one more argument per header.
+- **The hash** (`src/hhhash.rs`): a function from the header list and the HTTP version, computed
+  as AIL and Lookyloo do (AIL writes version `1` for HTTP/2 too). Most of it undoes what the crawler wrote: names hidden under
+  `X-Crawler-`, and a `Content-Length` added.
+- **The address** (`IpAddressExtractor`): parsed, then written back in its one short form.
+- **Tests**: the published HHHash example, each rule of the crawler, one response as WARC and as
+  WAT, records shaped as CC-NEWS's, on every Transport; both kinds in the characterization fixture
+  and in `tests/store.rs`.
+
+A separate Python script, applying AIL's formula to the raw records of the 3 Shards below, gave the
+same hash for all 63,826 pages.
+
+Measured on 3 Shards of CC-MAIN-2026-34 (Artifacts, Host Sightings):
+
+| Shard | `hhhash`, WARC | `hhhash`, WAT | `ip-address`, WARC and WAT |
+|---|---|---|---|
+| `…20260807101845…-00000` | 13,269, 19,800 | 13,069, 19,793 | 16,379, 19,608 |
+| `…20260812074805…-00000` | 13,061, 19,985 | 12,858, 19,982 | 16,594, 19,806 |
+| `…20260817095816…-00000` | 13,016, 20,043 | 12,840, 20,040 | 16,458, 19,799 |
+
+- 78 % of the pages were answered in HTTP/2 (`hhh:2:`), and 31 % of the addresses are IPv6.
+- WAT gave another hash than WARC for 8,334 pages, 13 %. In all but 7, a header repeated at two
+  places was moved to the first; in those 7, ia-web-commons rewrote a name (`P3P ` without its
+  space).
+- Writing both kinds to a local kvrocks over TCP took 0.9 to 1.0 s per Shard. After the 3 Shards the
+  store held 33,191 distinct hashes and 45,293 distinct addresses; a second run skipped them all.
+- Parsing (release, best of 3) took 5.6 to 5.7 s per WARC for `onion,favicon` and less than 0.1 s
+  more with both kinds; per WAT, 1.4 to 1.5 s and 1.8 s.
+- One CC-NEWS Shard gave 1,632 hashes, all `hhh:1:`, and no address; both pairs were marked done.
+
+### Rust concepts introduced
+
+**`Vec::dedup`**
+Removes each item equal to the one before it, in place: only neighbours are compared, which is the
+formula's own rule. Removing every duplicate would need a sorted `Vec`, or a set.
+
+**`join` on a list of byte slices**
+`names.join(&b':')` puts one byte between the slices of a `Vec<&[u8]>` and gives a `Vec<u8>`, as
+`join(":")` does for strings.
+
+**`Option` as an iterator**
+An `Option` is an iterator of zero or one item: `found.into_iter().collect()` makes a `Vec` of zero
+or one Artifact.
+
+**`max` on an enum**
+With `#[derive(PartialOrd, Ord)]`, variants rank in the order they are declared, so
+`protocols.iter().filter_map(parse).max()` is HTTP/2 as soon as one protocol says so. On no item at
+all, `max` is `None`, and `or_else` falls back to the status line.
+
+**`strip_prefix` on slices**
+`name.strip_prefix(b"X-Crawler-")` gives what follows the prefix, or `None`: the test and the cut in
+one call, on bytes as on strings.
+
+**`std::net::IpAddr`**
+An enum of the two versions. `parse` accepts every spelling of an address, `Display` writes one:
+going through the type makes two spellings equal.
+
+**A `Default` for `#[serde(default)]`**
+`serde` calls `Default::default` for a missing member. `#[derive(Default)]` on an enum can only pick
+a variant without data (`#[default]`): `HeaderValue::Other(IgnoredAny)` has some, so the `impl` is
+written by hand.
