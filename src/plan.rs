@@ -247,7 +247,8 @@ mod tests {
     use super::*;
     use crate::format::Dataset;
     use ArtifactKind::{
-        CookieName, Cryptocurrency, Favicon, InlineFavicon, Onion, ServerBanner, TrackingId,
+        CookieName, Cryptocurrency, Favicon, Hhhash, InlineFavicon, IpAddress, Onion, ServerBanner,
+        TrackingId,
     };
     use Format::{Warc, Wat, Wet};
 
@@ -338,13 +339,13 @@ mod tests {
 
     #[test]
     fn kinds_describing_the_server_are_read_from_wat_and_never_from_wet() {
-        let kinds = [ServerBanner, CookieName];
+        let kinds = [ServerBanner, CookieName, Hhhash, IpAddress];
         let plan = Plan::new(Dataset::CcMain, &kinds, Some(set(&[Wat, Wet]))).unwrap();
-        assert_eq!(
-            reads(&plan),
-            [(ServerBanner, set(&[Wat])), (CookieName, set(&[Wat]))]
-        );
-        assert!(Plan::new(Dataset::CcMain, &kinds, Some(set(&[Wet]))).is_err());
+        assert_eq!(reads(&plan), kinds.map(|kind| (kind, set(&[Wat]))));
+        for kind in kinds {
+            let from_wet = Plan::new(Dataset::CcMain, &[kind], Some(set(&[Wet])));
+            assert!(from_wet.is_err(), "{kind}");
+        }
     }
 
     #[test]

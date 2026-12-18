@@ -36,6 +36,7 @@ pub mod cryptocurrency_search;
 pub mod extractor;
 pub mod favicon_search;
 pub mod format;
+pub mod hhhash;
 pub mod inline_favicon;
 pub mod onion_search;
 pub mod page_record;
@@ -53,8 +54,8 @@ pub use artifact::{
 };
 use bandwidth::BandwidthCap;
 pub use extractor::{
-    CookieNameExtractor, CryptocurrencyExtractor, Extractor, FaviconExtractor,
-    InlineFaviconExtractor, OnionEngine, OnionExtractor, ServerBannerExtractor,
+    CookieNameExtractor, CryptocurrencyExtractor, Extractor, FaviconExtractor, HhhashExtractor,
+    InlineFaviconExtractor, IpAddressExtractor, OnionEngine, OnionExtractor, ServerBannerExtractor,
     TrackingIdExtractor,
 };
 pub use format::{ArchivePath, Dataset, Format, FormatSet};
@@ -1215,13 +1216,7 @@ fn parse_stream<R: Read>(
         // read.
         let page_url = String::from_utf8_lossy(&record.target_uri);
         let date = String::from_utf8_lossy(&record.date);
-        let page = to_page_record(
-            format,
-            &page_url,
-            &date,
-            &record.identified_payload_type,
-            &record.body,
-        );
+        let page = to_page_record(format, &page_url, &date, record.as_slice());
         if let Some(page) = page {
             hand_over(&page, shard, extractors, &mut records_scanned);
         }
@@ -1349,13 +1344,7 @@ fn parse_mmap(
         // invalid ones.
         let page_url = String::from_utf8_lossy(record.target_uri);
         let date = String::from_utf8_lossy(record.date);
-        let page = to_page_record(
-            format,
-            &page_url,
-            &date,
-            record.identified_payload_type,
-            record.body,
-        );
+        let page = to_page_record(format, &page_url, &date, record);
         if let Some(page) = page {
             hand_over(&page, shard, extractors, &mut records_scanned);
         }
@@ -1364,10 +1353,11 @@ fn parse_mmap(
     Ok(records_scanned)
 }
 
-/// The page one record of a `format` Archive holds: its `body` (the bytes
+/// The page one `record` of a `format` Archive holds: its `body` (the bytes
 /// after the WARC headers) is the HTTP response in WARC, a JSON document in
-/// WAT, the page's text in WET. `identified_payload_type` is the record's
-/// header of that name, empty if it has none: only WARC reads it.
+/// WAT, the page's text in WET. `page_url` and `date` are its `WARC-Target-URI`
+/// and `WARC-Date`, as text. The others are empty if it has none, and only WARC reads
+/// them: a WAT record has the response's in its JSON.
 ///
 /// `None` for a WAT record that describes no page: one made from a WARC
 /// `request` or `metadata` record, or one whose JSON can't be read. Such a
@@ -1376,24 +1366,25 @@ fn to_page_record<'a>(
     format: Format,
     page_url: &'a str,
     date: &'a str,
-    identified_payload_type: &'a [u8],
-    body: &'a [u8],
+    record: warc_parser::WarcSlice<'a>,
 ) -> Option<PageRecord<'a>> {
+    let given = |value: &'a [u8]| Some(value).filter(|value| !value.is_empty());
     match format {
         Format::Warc => Some(PageRecord::Warc(WarcResponse {
             page_url,
             date,
-            identified_payload_type: Some(identified_payload_type)
-                .filter(|identified| !identified.is_empty()),
-            http_response: body,
+            identified_payload_type: given(record.identified_payload_type),
+            ip_address: given(record.ip_address),
+            protocols: record.protocols,
+            http_response: record.body,
         })),
         // `date` is when the WAT was generated: the crawl date is read
         // from the JSON.
-        Format::Wat => WatMetadata::parse(page_url, body).map(PageRecord::Wat),
+        Format::Wat => WatMetadata::parse(page_url, record.body).map(PageRecord::Wat),
         Format::Wet => Some(PageRecord::Wet(WetConversion {
             page_url,
             date,
-            text: body,
+            text: record.body,
         })),
     }
 }

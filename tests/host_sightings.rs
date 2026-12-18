@@ -1,6 +1,6 @@
-// The kinds describing the server, `server-banner` and `cookie-name`, and
-// what they are built on: the response headers a Record gives, and the Host
-// and day of a Host Sighting.
+// The kinds describing the server, `server-banner`, `cookie-name`, `hhhash`
+// and `ip-address`, and what they are built on: the response headers and the
+// connection a Record gives, and the Host and day of a Host Sighting.
 //
 // Archives are parsed on every Transport.
 
@@ -10,8 +10,9 @@
 mod common;
 
 use cc_extract::{
-    ArtifactKind, CookieNameExtractor, Extractor, Findings, Format, HostSighting, HostSightings,
-    PageRecord, ServerBannerExtractor, Shard, WarcResponse, WatMetadata, parse_archive,
+    ArtifactKind, CookieNameExtractor, Extractor, Findings, Format, HhhashExtractor, HostSighting,
+    HostSightings, IpAddressExtractor, PageRecord, ServerBannerExtractor, Shard, WarcResponse,
+    WatMetadata, parse_archive,
 };
 use common::{WarcBuilder, http_response, on_every_transport};
 
@@ -24,6 +25,8 @@ fn warc_record<'a>(page_url: &'a str, date: &'a str, http_response: &'a [u8]) ->
         page_url,
         date,
         identified_payload_type: None,
+        ip_address: None,
+        protocols: Vec::new(),
         http_response,
     })
 }
@@ -31,8 +34,14 @@ fn warc_record<'a>(page_url: &'a str, date: &'a str, http_response: &'a [u8]) ->
 /// The JSON of a WAT record whose `Headers` member is `headers`, as given:
 /// `serde_json::json!` would sort its members by name.
 fn wat_json_with_headers(headers: &str) -> String {
+    wat_json_with("", headers)
+}
+
+/// The same, with `warc_headers` too, members written as given, each after a
+/// comma, among the WARC headers.
+fn wat_json_with(warc_headers: &str, headers: &str) -> String {
     format!(
-        r#"{{"Envelope":{{"WARC-Header-Metadata":{{"WARC-Type":"response","WARC-Target-URI":"{PAGE}","WARC-Date":"{DATE}"}},"Payload-Metadata":{{"HTTP-Response-Metadata":{{"Headers":{headers}}}}}}}}}"#
+        r#"{{"Envelope":{{"WARC-Header-Metadata":{{"WARC-Type":"response","WARC-Target-URI":"{PAGE}","WARC-Date":"{DATE}"{warc_headers}}},"Payload-Metadata":{{"HTTP-Response-Metadata":{{"Response-Message":{{"Version":"HTTP/1.1","Status":"200","Reason":"OK"}},"Headers":{headers}}}}}}}}}"#
     )
 }
 
@@ -141,6 +150,37 @@ fn a_wat_record_with_odd_headers_is_still_read() {
     }
 }
 
+/// WAT writes one protocol as a string, several as an array.
+#[test]
+fn a_wat_record_gives_its_address_and_protocols() {
+    for (written, protocols) in [
+        (r#""http/1.1""#, &["http/1.1"][..]),
+        (r#"["h2","tls/1.3"]"#, &["h2", "tls/1.3"]),
+    ] {
+        let warc_headers = format!(r#","WARC-IP-Address":"192.0.2.7","WARC-Protocol":{written}"#);
+        let json = wat_json_with(&warc_headers, "{}");
+        let record = PageRecord::Wat(WatMetadata::parse(PAGE, json.as_bytes()).unwrap());
+        assert_eq!(record.ip_address(), Some(&b"192.0.2.7"[..]));
+        let expected: Vec<&[u8]> = protocols.iter().map(|p| p.as_bytes()).collect();
+        assert_eq!(record.protocols(), expected);
+    }
+}
+
+/// A connection header of an unexpected shape loses its value, not the Page.
+#[test]
+fn a_wat_record_with_odd_connection_headers_is_still_read() {
+    for odd in ["5", "null", "{}", "[1]"] {
+        let warc_headers = format!(r#","WARC-IP-Address":{odd},"WARC-Protocol":{odd}"#);
+        let json = wat_json_with(&warc_headers, r#"{"Server":"nginx"}"#);
+        let metadata = WatMetadata::parse(PAGE, json.as_bytes())
+            .unwrap_or_else(|| panic!("{odd}: the record is not read"));
+        let record = PageRecord::Wat(metadata);
+        assert_eq!(record.ip_address(), None, "{odd}");
+        assert!(record.protocols().is_empty(), "{odd}");
+        assert_eq!(headers_of(&record), pairs(&[("Server", "nginx")]), "{odd}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host and day
 // ---------------------------------------------------------------------------
@@ -197,17 +237,29 @@ const SHARD: &str = "CC-MAIN-20250101000000-20250101010101-00000";
 /// The outer `WARC-Date` of WAT records: when the WAT was generated.
 const WAT_DATE: &str = "2025-01-09T00:00:00Z";
 
-/// What both kinds find in `archive`, `server-banner` first. Every
-/// Transport must find the same.
+/// What `server-banner` and `cookie-name` find in `archive`, in this order.
 fn found_in(test_name: &str, format: Format, archive: &[u8]) -> [HostSightings; 2] {
+    found_by(test_name, format, archive, || {
+        [
+            Box::new(ServerBannerExtractor::new()),
+            Box::new(CookieNameExtractor::new()),
+        ]
+    })
+}
+
+/// What two extractors find in `archive`, in their order. Every Transport
+/// must find the same: `extractors` makes new ones for each.
+fn found_by(
+    test_name: &str,
+    format: Format,
+    archive: &[u8],
+    extractors: impl Fn() -> [Box<dyn Extractor>; 2],
+) -> [HostSightings; 2] {
     let shard = Shard::from_archive_name(SHARD);
     let archive_name = format!("{SHARD}{}", format.suffix());
     let mut runs =
         on_every_transport(test_name, &archive_name, archive).map(|(name, transport)| {
-            let mut extractors: Vec<Box<dyn Extractor>> = vec![
-                Box::new(ServerBannerExtractor::new()),
-                Box::new(CookieNameExtractor::new()),
-            ];
+            let mut extractors = extractors();
             parse_archive(transport, format, &shard, &mut extractors)
                 .unwrap_or_else(|e| panic!("{name}: parse failed: {e}"));
             let found: Vec<HostSightings> = extractors
@@ -400,4 +452,132 @@ fn merging_findings_unions_host_sightings() {
             ("server:b", day_1),
         ]))
     );
+}
+
+// ---------------------------------------------------------------------------
+// `hhhash` and `ip-address`
+// ---------------------------------------------------------------------------
+
+/// What `hhhash` and `ip-address` find in `archive`, in this order.
+fn fingerprints_in(test_name: &str, format: Format, archive: &[u8]) -> [HostSightings; 2] {
+    found_by(test_name, format, archive, || {
+        [
+            Box::new(HhhashExtractor::new()),
+            Box::new(IpAddressExtractor::new()),
+        ]
+    })
+}
+
+/// SHA-256 of `server:content-encoding:content-length:date`.
+const HTTP_2_HASH: &str = "7a5adfbf2552f9dd6563a629e5b3ec5356a1b97a73b0f8521c0739a44024e632";
+/// SHA-256 of `Server:Date`.
+const HTTP_1_HASH: &str = "8a715bebde87769b509d4ae3cdc9b6d3ddfbb2abbe06e6bc4f3c8abaed15e727";
+
+/// An HTTP/2 answer as the crawler writes it in a WARC Archive, and the same
+/// one in WAT, where the repeated `WARC-Protocol` is an array.
+#[test]
+fn warc_and_wat_give_the_same_hash_and_address() {
+    let response = http_response(
+        &[
+            ("server", "nginx"),
+            ("X-Crawler-content-encoding", "gzip"),
+            ("X-Crawler-content-length", "9"),
+            ("Content-Length", "2"),
+            ("date", "Wed, 01 Jan 2025 00:00:01 GMT"),
+        ],
+        "hi",
+    );
+    let warc = WarcBuilder::new()
+        .response_with(
+            PAGE,
+            DATE,
+            &[
+                ("WARC-IP-Address", "2001:DB8:0:0:0:0:0:1"),
+                ("WARC-Protocol", "h2"),
+                ("WARC-Protocol", "tls/1.3"),
+            ],
+            &response,
+        )
+        .finish();
+    let json = wat_json_with(
+        r#","WARC-IP-Address":"2001:DB8:0:0:0:0:0:1","WARC-Protocol":["h2","tls/1.3"]"#,
+        r#"{"server":"nginx","X-Crawler-content-encoding":"gzip","X-Crawler-content-length":"9","Content-Length":"2","date":"Wed, 01 Jan 2025 00:00:01 GMT"}"#,
+    );
+    let wat = WarcBuilder::new()
+        .wat_metadata(PAGE, WAT_DATE, &json)
+        .finish();
+
+    let expected = [
+        on_page(&[&format!("hhh:2:{HTTP_2_HASH}")]),
+        on_page(&["2001:db8::1"]),
+    ];
+    for (format, archive) in [(Format::Warc, warc), (Format::Wat, wat)] {
+        let test_name = format!("warc_and_wat_give_the_same_hash_and_address_{format}");
+        assert_eq!(
+            fingerprints_in(&test_name, format, &archive),
+            expected,
+            "{format}"
+        );
+    }
+}
+
+/// CC-NEWS writes no `WARC-Protocol`, and the address on `request` Records
+/// only: the version comes from the status line, and no address is found.
+#[test]
+fn a_record_without_protocol_or_address_gives_a_hash_alone() {
+    let headers = [("Server", "nginx"), ("Date", "today")];
+    let warc = WarcBuilder::new()
+        .response(PAGE, DATE, &http_response(&headers, ""))
+        .finish();
+    let json = wat_json_with_headers(r#"{"Server":"nginx","Date":"today"}"#);
+    let wat = WarcBuilder::new()
+        .wat_metadata(PAGE, WAT_DATE, &json)
+        .finish();
+
+    for (format, archive) in [(Format::Warc, warc), (Format::Wat, wat)] {
+        let test_name = format!("a_record_without_protocol_or_address_{format}");
+        assert_eq!(
+            fingerprints_in(&test_name, format, &archive),
+            [on_page(&[&format!("hhh:1:{HTTP_1_HASH}")]), seen(&[])],
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn a_response_without_headers_has_no_hash() {
+    let archive = WarcBuilder::new()
+        .response(PAGE, DATE, b"HTTP/1.1 200 OK\r\n\r\nhi")
+        .finish();
+    assert_eq!(
+        fingerprints_in(
+            "a_response_without_headers_has_no_hash",
+            Format::Warc,
+            &archive
+        ),
+        [seen(&[]), seen(&[])]
+    );
+}
+
+#[test]
+fn one_address_has_one_spelling() {
+    let mut archive = WarcBuilder::new();
+    for address in [
+        "192.0.2.7",
+        "2001:db8::7",
+        "2001:0DB8:0000:0000:0000:0000:0000:0007",
+        // No address.
+        "",
+        "192.0.2",
+        "192.0.2.7:443",
+        "www.example.com",
+    ] {
+        archive = archive.response_with(PAGE, DATE, &[("WARC-IP-Address", address)], b"x");
+    }
+    let [_, addresses] = fingerprints_in(
+        "one_address_has_one_spelling",
+        Format::Warc,
+        &archive.finish(),
+    );
+    assert_eq!(addresses, on_page(&["192.0.2.7", "2001:db8::7"]));
 }

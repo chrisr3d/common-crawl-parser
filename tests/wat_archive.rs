@@ -16,9 +16,9 @@
 #[allow(dead_code)]
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use cc_extract::{Format, OnionEngine, Shard, Sighting, Transport};
+use cc_extract::{Format, HostSighting, OnionEngine, Shard, Sighting, Transport};
 use common::{
     Snapshot, WarcBuilder, assert_all_agree, http_response, parse, parse_together,
     parse_with_every_combination, wat_json, wat_request_json, wat_response_json, write_archive,
@@ -68,6 +68,13 @@ const DATE_B: &str = "2025-01-01T00:00:02Z";
 /// the single-record WAT Archives of the last tests.
 const PAGE_C: &str = "https://example.net/docs/page.html";
 const DATE_C: &str = "2025-01-01T00:00:03Z";
+
+/// `hhhash` of the header names `Content-Type:Onion-Location`, page A's.
+const TWO_HEADERS_HASH: &str =
+    "hhh:1:655e6ca45c44595a24bf8593b9f6d58601560025504e206ff3006d57267f7665";
+/// `hhhash` of `Content-Type` alone, pages B's and C's.
+const ONE_HEADER_HASH: &str =
+    "hhh:1:85eb00994d09e4d052a0480491f909eaf1674566972877d1a5932d0f014444b7";
 
 /// The same three pages as a WARC, a WAT and a WET Archive, written the
 /// way Common Crawl derives WAT and WET from WARC.
@@ -238,6 +245,13 @@ fn expected_snapshot() -> Snapshot {
                 vec![seen_on(PAGE_C, DATE_C)],
             ),
         ]),
+        hhhashes: BTreeMap::from([
+            (TWO_HEADERS_HASH.to_string(), on_hosts(&["example.com"])),
+            (
+                ONE_HEADER_HASH.to_string(),
+                on_hosts(&["example.org", "example.net"]),
+            ),
+        ]),
         ..Snapshot::default()
     }
 }
@@ -257,6 +271,17 @@ fn seen_on(page_url: &str, date: &str) -> Sighting {
         date: date.to_string(),
         shard: shard(),
     }
+}
+
+/// Host Sightings on `hosts`, the day every page of the fixture was crawled.
+fn on_hosts(hosts: &[&str]) -> BTreeSet<HostSighting> {
+    hosts
+        .iter()
+        .map(|host| HostSighting {
+            day: "2025-01-01".to_string(),
+            host: host.to_string(),
+        })
+        .collect()
 }
 
 /// `onion` accepts WAT + WET instead of WARC, `favicon` WAT.
@@ -377,6 +402,7 @@ fn escaped_json_strings_are_read() {
                 "https://example.net/icons/fav.png".to_string(),
                 on_c()
             )]),
+            hhhashes: BTreeMap::from([(TWO_HEADERS_HASH.to_string(), on_hosts(&["example.net"]))]),
             ..Snapshot::default()
         }
     );

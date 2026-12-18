@@ -77,6 +77,18 @@ const ETHEREUM: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
 /// In the `Server` header of pages A and C, and C's `X-Powered-By`.
 const BANNER: &str = "Example/1.0 (Unix)";
 
+/// The address pages A and C were read from (a documentation range), in an
+/// unusual spelling for C.
+const ADDRESS: &str = "2001:db8::7";
+const ADDRESS_WRITTEN_LONG: &str = "2001:0DB8:0:0:0:0:0:7";
+/// SHA-256 of `Content-Type:Server:Set-Cookie:Onion-Location:Link`, page A's
+/// header names.
+const HASH_A: &str = "f1c19fdb6beec8e878df3b07dbfa36013185449591890e10994454b9cdf4630f";
+/// SHA-256 of `Content-Type`, the one header of pages B, D and E.
+const HASH_B: &str = "85eb00994d09e4d052a0480491f909eaf1674566972877d1a5932d0f014444b7";
+/// SHA-256 of `Content-Type:server:X-Powered-By:Set-Cookie`, page C's.
+const HASH_C: &str = "e767a1d13f0fd8fecab4648540dcae052c19348e6ab7e5eab5f766cad97479b7";
+
 /// Page A: HTML with three favicon tags and most of the onions.
 const PAGE_A: &str = "https://example.com/blog/post.html";
 const DATE_A: &str = "2025-01-01T00:00:01Z";
@@ -92,6 +104,9 @@ const PAGE_D: &str = "https://protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vf
 const DATE_D: &str = "2025-01-01T00:00:04Z";
 const PAGE_E: &str =
     "https://nytimesn7cgmftshazwhfgzm37qxb44r64ytbb2dj3x62d2lljsciiyd.onion.ly/about";
+/// The Hosts of pages D and E.
+const HOST_D: &str = "protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion.ly";
+const HOST_E: &str = "nytimesn7cgmftshazwhfgzm37qxb44r64ytbb2dj3x62d2lljsciiyd.onion.ly";
 const DATE_E: &str = "2025-01-01T00:00:05Z";
 
 /// Build the fixture Archive: three pages, each preceded by its `request`
@@ -141,9 +156,14 @@ Donate: {UPPERCASE_BECH32} or {ETHEREUM}
                 "GET /blog/post.html HTTP/1.1\r\nHost: example.com\r\nReferer: http://{NON_RESPONSE_V2}/?id={NON_RESPONSE_TRACKING_ID}\r\n\r\n"
             ),
         )
-        .response(
+        .response_with(
             PAGE_A,
             DATE_A,
+            &[
+                ("WARC-IP-Address", ADDRESS),
+                ("WARC-Protocol", "h2"),
+                ("WARC-Protocol", "tls/1.3"),
+            ],
             &http_response(
                 &[
                     ("Content-Type", "text/html; charset=utf-8"),
@@ -183,9 +203,13 @@ Donate: {UPPERCASE_BECH32} or {ETHEREUM}
             DATE_C,
             "GET /notes.txt HTTP/1.1\r\nHost: example.net\r\n\r\n",
         )
-        .response(
+        .response_with(
             PAGE_C,
             DATE_C,
+            &[
+                ("WARC-IP-Address", ADDRESS_WRITTEN_LONG),
+                ("WARC-Protocol", "http/1.1"),
+            ],
             &http_response(
                 &[
                     ("Content-Type", "text/plain"),
@@ -300,6 +324,14 @@ fn expected_snapshot() -> Snapshot {
             ("sid", &["example.com", "example.net"]),
             ("lang", &["example.com"]),
         ]),
+        hhhashes: on_hosts(&[
+            // HTTP/2 by its `WARC-Protocol`, whatever the status line says.
+            (&format!("hhh:2:{HASH_A}"), &["example.com"]),
+            (&format!("hhh:1:{HASH_B}"), &["example.org", HOST_D, HOST_E]),
+            (&format!("hhh:1:{HASH_C}"), &["example.net"]),
+        ]),
+        // The other responses don't say which address answered.
+        ip_addresses: on_hosts(&[(ADDRESS, &["example.com", "example.net"])]),
     }
 }
 

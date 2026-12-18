@@ -6,9 +6,10 @@
 //   2. What are the body bytes? (Content-Length header + body data)
 // and for a page, where and when it was crawled (WARC-Target-URI, WARC-Date)
 // and the type Common Crawl detected from its bytes
-// (WARC-Identified-Payload-Type).
+// (WARC-Identified-Payload-Type); and how the crawler reached its server
+// (WARC-IP-Address, WARC-Protocol).
 //
-// By parsing only these five headers and skipping the other records' bodies
+// By parsing only these seven headers and skipping the other records' bodies
 // entirely, we avoid reading ~60% of the decompressed data into memory. This
 // is the same philosophy ripgrep uses: do the minimum work to determine
 // relevance, then only process what matters.
@@ -69,7 +70,7 @@ fn is_blank(line: &[u8]) -> bool {
 /// slice it is.
 ///
 /// `#[derive(Default)]` writes a `default()` for any `V` that has one
-/// itself: `false`, `None`, and two empty values, `Vec::new()` or `&[]`.
+/// itself: `false`, `None`, and empty values, `Vec::new()` or `&[]`.
 #[derive(Default)]
 struct RecordHeaders<V> {
     /// Whether the record's `WARC-Type` is the one the parser returns.
@@ -84,14 +85,22 @@ struct RecordHeaders<V> {
     /// Its `WARC-Identified-Payload-Type`: the type Common Crawl detected
     /// from the payload's bytes. Empty if it has none.
     identified_payload_type: V,
+    /// Its `WARC-IP-Address`: the address the crawler connected to. Empty if
+    /// it has none.
+    ip_address: V,
+    /// Its `WARC-Protocol` values, in order: `h2` then `tls/1.3`, each on a
+    /// line of its own.
+    protocols: Vec<V>,
 }
 
 impl<V> RecordHeaders<V> {
     /// Read one header `line`, keeping what it says if it is a header the
     /// parsers read: `WARC-Type` (compared with `record_type`),
-    /// `Content-Length`, `WARC-Target-URI`, `WARC-Date` or
-    /// `WARC-Identified-Payload-Type`. Any other line is passed over. A
-    /// header given twice keeps its last value.
+    /// `Content-Length`, `WARC-Target-URI`, `WARC-Date`,
+    /// `WARC-Identified-Payload-Type`, `WARC-IP-Address` or
+    /// `WARC-Protocol`. Any other line is passed over. A header given twice
+    /// keeps its last value, but `WARC-Protocol`, meant to be repeated,
+    /// keeps them all.
     ///
     /// The bound `V: From<&'a [u8]>` sits on the method, where `'a` is
     /// known: for a `&[u8]`, it must be the data's lifetime, so that a value
@@ -110,6 +119,10 @@ impl<V> RecordHeaders<V> {
             self.date = V::from(value);
         } else if let Some(value) = header_value(line, b"WARC-Identified-Payload-Type:") {
             self.identified_payload_type = V::from(value);
+        } else if let Some(value) = header_value(line, b"WARC-IP-Address:") {
+            self.ip_address = V::from(value);
+        } else if let Some(value) = header_value(line, b"WARC-Protocol:") {
+            self.protocols.push(V::from(value));
         }
     }
 
@@ -217,8 +230,8 @@ fn cut_record() -> io::Error {
 /// reserve more.
 const MAX_BODY_RESERVE: usize = 8 * 1024 * 1024;
 
-/// A parsed WARC record of the wanted type — the fields we need for .onion
-/// extraction.
+/// A parsed WARC record of the wanted type — its body and the headers the
+/// extractors read.
 ///
 /// Records of other types are skipped entirely (their bodies are never
 /// read). This struct only exists for records whose `WARC-Type` is the one
@@ -230,6 +243,10 @@ const MAX_BODY_RESERVE: usize = 8 * 1024 * 1024;
 /// - `identified_payload_type`: the type Common Crawl detected from the
 ///   payload's bytes, such as `text/html` (WARC-Identified-Payload-Type
 ///   header, written in CC-MAIN, not in CC-NEWS)
+/// - `ip_address`: the address the crawler connected to (WARC-IP-Address
+///   header, which CC-NEWS writes on `request` records only)
+/// - `protocols`: the protocols spoken with the server, such as `h2` and
+///   `tls/1.3` (WARC-Protocol headers, written in CC-MAIN since 2024)
 ///
 /// The first two let us track *where* and *when* each .onion address was
 /// found, not just *which archive* it appeared in. They are the header's
@@ -240,6 +257,27 @@ pub struct WarcRecord {
     pub target_uri: Vec<u8>,
     pub date: Vec<u8>,
     pub identified_payload_type: Vec<u8>,
+    pub ip_address: Vec<u8>,
+    pub protocols: Vec<Vec<u8>>,
+}
+
+impl WarcRecord {
+    /// This record as the slice parser gives one, borrowing its buffers:
+    /// what comes after the parsers is then written once for both.
+    ///
+    /// A `&Vec<u8>` turns into a `&[u8]` by itself (*deref coercion*). A
+    /// `Vec<Vec<u8>>` doesn't turn into a `Vec<&[u8]>`: its elements are of
+    /// another size, so a new list is built, of references to the values.
+    pub fn as_slice(&self) -> WarcSlice<'_> {
+        WarcSlice {
+            body: &self.body,
+            target_uri: &self.target_uri,
+            date: &self.date,
+            identified_payload_type: &self.identified_payload_type,
+            ip_address: &self.ip_address,
+            protocols: self.protocols.iter().map(Vec::as_slice).collect(),
+        }
+    }
 }
 
 /// Iterates the WARC records of one type from a `BufRead` source.
@@ -324,7 +362,7 @@ impl<R: BufRead> Iterator for WarcRecordIter<R> {
             //
             // We read header lines until the blank line that separates
             // headers from body. Each line goes to `RecordHeaders::read`,
-            // which keeps only the four headers we need.
+            // which keeps only the headers we need.
             let mut headers = RecordHeaders::<Vec<u8>>::default();
             loop {
                 match self.read_line() {
@@ -396,6 +434,8 @@ impl<R: BufRead> Iterator for WarcRecordIter<R> {
                 target_uri: headers.target_uri,
                 date: headers.date,
                 identified_payload_type: headers.identified_payload_type,
+                ip_address: headers.ip_address,
+                protocols: headers.protocols,
             }));
         }
     }
@@ -445,13 +485,16 @@ fn skip_bytes<R: Read>(reader: &mut R, mut n: usize) -> io::Result<()> {
 /// slice.
 ///
 /// Unlike `WarcRecord` which owns its data, this borrows directly
-/// from the mmap. Zero allocation, zero copying — the bytes stay in
-/// the OS page cache and are accessed through virtual memory.
+/// from the mmap. Zero copying — the bytes stay in the OS page cache and
+/// are accessed through virtual memory. Only the list of `protocols`, two
+/// slices at most in practice, is allocated.
 pub struct WarcSlice<'a> {
     pub body: &'a [u8],
     pub target_uri: &'a [u8],
     pub date: &'a [u8],
     pub identified_payload_type: &'a [u8],
+    pub ip_address: &'a [u8],
+    pub protocols: Vec<&'a [u8]>,
 }
 
 /// Iterates the WARC records of one type from a contiguous byte slice.
@@ -577,6 +620,8 @@ impl<'a> Iterator for WarcSliceIter<'a> {
                 target_uri: headers.target_uri,
                 date: headers.date,
                 identified_payload_type: headers.identified_payload_type,
+                ip_address: headers.ip_address,
+                protocols: headers.protocols,
             }));
         }
     }
@@ -758,6 +803,52 @@ mod tests {
             .unwrap();
         assert_eq!(records.len(), 1, "Only the trailing response is returned");
         assert_eq!(records[0].body, b"hello");
+    }
+
+    /// The `WARC-IP-Address` and the `WARC-Protocol` values each parser,
+    /// streaming then slice, reads from a `response` record with these
+    /// header lines.
+    fn connection_of(header_lines: &str) -> [(Vec<u8>, Vec<Vec<u8>>); 2] {
+        let record = format!(
+            "WARC/1.0\r\nWARC-Type: response\r\n{header_lines}Content-Length: 5\r\n\r\nhello\r\n\r\n"
+        );
+        let data = record.as_bytes();
+        let streaming = WarcRecordIter::new(BufReader::new(data), "response")
+            .next()
+            .unwrap()
+            .unwrap();
+        let sliced = WarcSliceIter::new(data, "response")
+            .next()
+            .unwrap()
+            .unwrap();
+        [
+            (streaming.ip_address, streaming.protocols),
+            (
+                sliced.ip_address.to_vec(),
+                sliced.protocols.iter().map(|p| p.to_vec()).collect(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn both_parsers_keep_the_address_and_every_protocol() {
+        // As Common Crawl writes an HTTP/2 fetch: one line per protocol.
+        let both = (
+            b"192.0.2.7".to_vec(),
+            vec![b"h2".to_vec(), b"tls/1.3".to_vec()],
+        );
+        assert_eq!(
+            connection_of(
+                "WARC-IP-Address: 192.0.2.7\r\nWARC-Protocol: h2\r\nwarc-protocol: tls/1.3\r\n"
+            ),
+            [both.clone(), both]
+        );
+    }
+
+    #[test]
+    fn a_record_without_address_or_protocol_has_none() {
+        let none = (Vec::new(), Vec::new());
+        assert_eq!(connection_of(""), [none.clone(), none]);
     }
 
     /// What each parser, streaming then slice, reads from a `response`

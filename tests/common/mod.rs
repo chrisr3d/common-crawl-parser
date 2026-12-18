@@ -25,8 +25,9 @@ use std::time::Instant;
 use cc_extract::store::Store;
 use cc_extract::{
     ArtifactKind, CookieNameExtractor, CryptocurrencyExtractor, Extractor, FaviconExtractor,
-    Findings, Format, HostSighting, InlineFavicon, OnionEngine, OnionExtractor,
-    ServerBannerExtractor, Shard, Sighting, TrackingIdExtractor, Transport, parse_archive,
+    Findings, Format, HhhashExtractor, HostSighting, InlineFavicon, IpAddressExtractor,
+    OnionEngine, OnionExtractor, ServerBannerExtractor, Shard, Sighting, TrackingIdExtractor,
+    Transport, parse_archive,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -395,6 +396,8 @@ pub struct Snapshot {
     pub cryptocurrencies: BTreeMap<String, Vec<Sighting>>,
     pub server_banners: BTreeMap<String, BTreeSet<HostSighting>>,
     pub cookie_names: BTreeMap<String, BTreeSet<HostSighting>>,
+    pub hhhashes: BTreeMap<String, BTreeSet<HostSighting>>,
+    pub ip_addresses: BTreeMap<String, BTreeSet<HostSighting>>,
 }
 
 /// Parse one Archive in `format` with the extractor of every kind but
@@ -423,6 +426,8 @@ pub fn parse_together(
         Box::new(CryptocurrencyExtractor::new()),
         Box::new(ServerBannerExtractor::new()),
         Box::new(CookieNameExtractor::new()),
+        Box::new(HhhashExtractor::new()),
+        Box::new(IpAddressExtractor::new()),
     ];
     for (transport, format) in archives {
         parse_archive(transport, format, shard, &mut extractors)
@@ -443,7 +448,9 @@ pub fn parse_together(
                     ArtifactKind::Cryptocurrency => &mut snapshot.cryptocurrencies,
                     ArtifactKind::InlineFavicon
                     | ArtifactKind::ServerBanner
-                    | ArtifactKind::CookieName => unreachable!("{kind} finds another shape"),
+                    | ArtifactKind::CookieName
+                    | ArtifactKind::Hhhash
+                    | ArtifactKind::IpAddress => unreachable!("{kind} finds another shape"),
                 };
                 into.extend(found);
             }
@@ -451,6 +458,8 @@ pub fn parse_together(
                 let into = match kind {
                     ArtifactKind::ServerBanner => &mut snapshot.server_banners,
                     ArtifactKind::CookieName => &mut snapshot.cookie_names,
+                    ArtifactKind::Hhhash => &mut snapshot.hhhashes,
+                    ArtifactKind::IpAddress => &mut snapshot.ip_addresses,
                     ArtifactKind::Onion
                     | ArtifactKind::Favicon
                     | ArtifactKind::InlineFavicon
@@ -509,13 +518,15 @@ fn timed(name: String, parse: impl FnOnce() -> Snapshot) -> (String, Snapshot) {
     let start = Instant::now();
     let snapshot = parse();
     eprintln!(
-        "{name:>13}: {} onion(s), {} favicon URL(s), {} tracking id(s), {} cryptocurrency address(es), {} server banner(s), {} cookie name(s) in {:.1?}",
+        "{name:>13}: {} onion(s), {} favicon URL(s), {} tracking id(s), {} cryptocurrency address(es), {} server banner(s), {} cookie name(s), {} header hash(es), {} IP address(es) in {:.1?}",
         snapshot.onions.len(),
         snapshot.favicon_urls.len(),
         snapshot.tracking_ids.len(),
         snapshot.cryptocurrencies.len(),
         snapshot.server_banners.len(),
         snapshot.cookie_names.len(),
+        snapshot.hhhashes.len(),
+        snapshot.ip_addresses.len(),
         start.elapsed()
     );
     (name, snapshot)
@@ -563,6 +574,12 @@ pub fn assert_all_agree(results: &[(String, Snapshot)]) {
                     "cookie_names",
                     &reference.cookie_names,
                     &snapshot.cookie_names,
+                ),
+                ("hhhashes", &reference.hhhashes, &snapshot.hhhashes),
+                (
+                    "ip_addresses",
+                    &reference.ip_addresses,
+                    &snapshot.ip_addresses,
                 ),
             ] {
                 diff_map(field, expected, actual, &mut section);

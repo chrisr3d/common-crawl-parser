@@ -136,6 +136,14 @@ fn two_shards() -> [ShardFindings; 2] {
                     ArtifactKind::CookieName,
                     host_sightings(&[("sid", &[("2025-01-01", "a.example")])]),
                 ),
+                (
+                    ArtifactKind::Hhhash,
+                    host_sightings(&[("hhh:2:00ab", &[("2025-01-01", "a.example")])]),
+                ),
+                (
+                    ArtifactKind::IpAddress,
+                    host_sightings(&[("2001:db8::1", &[("2025-01-01", "a.example")])]),
+                ),
             ],
         ),
         (
@@ -182,6 +190,12 @@ fn two_shards() -> [ShardFindings; 2] {
                     ArtifactKind::CookieName,
                     host_sightings(&[("lang", &[("2025-01-01", "a.example")])]),
                 ),
+                (
+                    ArtifactKind::Hhhash,
+                    host_sightings(&[("hhh:2:00ab", &[("2025-01-01", "b.example")])]),
+                ),
+                // Nothing found, as on every CC-NEWS Shard.
+                (ArtifactKind::IpAddress, host_sightings(&[])),
             ],
         ),
     ]
@@ -524,10 +538,16 @@ async fn host_sightings_leave_the_keys_of_page_sightings_alone() {
         "artifacts:cookie-name".to_string(),
         "cookie-name:sid".to_string(),
         "cookie-name:lang".to_string(),
+        "artifacts:hhhash".to_string(),
+        "hhhash:hhh:2:00ab".to_string(),
+        "artifacts:ip-address".to_string(),
+        "ip-address:2001:db8::1".to_string(),
+        "host:a.example:ip-address".to_string(),
     ];
     for host in ["a.example", "b.example"] {
         added.push(format!("host:{host}:server-banner"));
         added.push(format!("host:{host}:cookie-name"));
+        added.push(format!("host:{host}:hhhash"));
     }
     // The done marks differ by design.
     added.push("processed".to_string());

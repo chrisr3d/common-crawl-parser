@@ -35,10 +35,11 @@ use cc_extract::store::{
 };
 use cc_extract::{
     ArchivePath, ArtifactKind, CookieNameExtractor, CryptocurrencyExtractor, Extractor,
-    FaviconExtractor, Findings, Format, FormatSet, HttpClient, InlineFaviconExtractor, Jobs,
-    KvrocksStore, OnionEngine, OnionExtractor, ParseError, Plan, READ_TIMEOUT,
-    ServerBannerExtractor, Shard, StoreAddress, TrackingIdExtractor, Transport, download_archive,
-    download_archive_to_memory, download_failure_repeats, download_path, parse_archive, spawn_each,
+    FaviconExtractor, Findings, Format, FormatSet, HhhashExtractor, HttpClient,
+    InlineFaviconExtractor, IpAddressExtractor, Jobs, KvrocksStore, OnionEngine, OnionExtractor,
+    ParseError, Plan, READ_TIMEOUT, ServerBannerExtractor, Shard, StoreAddress,
+    TrackingIdExtractor, Transport, download_archive, download_archive_to_memory,
+    download_failure_repeats, download_path, parse_archive, spawn_each,
 };
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,8 @@ fn new_extractor(kind: ArtifactKind, onion_engine: OnionEngine) -> Box<dyn Extra
         ArtifactKind::Cryptocurrency => Box::new(CryptocurrencyExtractor::new()),
         ArtifactKind::ServerBanner => Box::new(ServerBannerExtractor::new()),
         ArtifactKind::CookieName => Box::new(CookieNameExtractor::new()),
+        ArtifactKind::Hhhash => Box::new(HhhashExtractor::new()),
+        ArtifactKind::IpAddress => Box::new(IpAddressExtractor::new()),
     }
 }
 

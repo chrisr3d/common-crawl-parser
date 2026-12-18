@@ -186,6 +186,8 @@ fn expected_sightings() -> Vec<Findings> {
         Findings::empty(ArtifactKind::Cryptocurrency),
         Findings::empty(ArtifactKind::ServerBanner),
         Findings::empty(ArtifactKind::CookieName),
+        Findings::empty(ArtifactKind::Hhhash),
+        Findings::empty(ArtifactKind::IpAddress),
     ]
 }
 

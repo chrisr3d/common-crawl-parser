@@ -1,9 +1,11 @@
 // Artifact kinds, Shards and Sightings — the vocabulary extractors speak
 //
-// An Artifact is one value found in a crawled page (one `.onion` address,
-// one favicon URL, one inline favicon image, one tracking identifier, one
-// cryptocurrency address, one server banner, one cookie name). A Sighting
-// records where and when it was seen, in one of two shapes:
+// An Artifact is one value found in a crawled page, in the response headers it
+// came with or in what the crawler noted of the connection (one `.onion`
+// address, one favicon URL, one inline favicon image, one tracking identifier,
+// one cryptocurrency address, one server banner, one cookie name, one hash of
+// header names, one IP address). A Sighting records where and when it was
+// seen, in one of two shapes:
 //
 //   - a Page Sighting (`Sighting`), for what a page's content holds: the
 //     page, the crawl date, and the Shard the page was read from;
@@ -70,6 +72,10 @@ pub enum ArtifactKind {
     ServerBanner,
     /// Names of the cookies a server sets
     CookieName,
+    /// Hash of the names of a server's response headers, in order (HHHash)
+    Hhhash,
+    /// IP address the crawler reached a server at
+    IpAddress,
 }
 
 impl ArtifactKind {
@@ -121,10 +127,13 @@ impl ArtifactKind {
             // the visible text, and only WARC those in scripts, attribute
             // values and comments.
             ArtifactKind::Cryptocurrency => &[&[Format::Warc], &[Format::Wat, Format::Wet]],
-            // Both keep the response's headers; WET keeps none.
-            ArtifactKind::ServerBanner | ArtifactKind::CookieName => {
-                &[&[Format::Warc], &[Format::Wat]]
-            }
+            // Both keep the response's headers and the server's address; WET
+            // keeps neither. WAT writes a header sent at two separate places
+            // once: some `hhhash` values differ from WARC's.
+            ArtifactKind::ServerBanner
+            | ArtifactKind::CookieName
+            | ArtifactKind::Hhhash
+            | ArtifactKind::IpAddress => &[&[Format::Warc], &[Format::Wat]],
         }
     }
 }
@@ -295,7 +304,7 @@ pub enum Findings {
     /// `inline-favicon`: each image, keyed by its SHA-256, with its
     /// Page Sightings.
     InlineFavicons(InlineFavicons),
-    /// A kind describing the server: each Artifact (a banner, a cookie name)
+    /// A kind describing the server: each Artifact (a banner, an address)
     /// mapped to its Host Sightings.
     HostSightings(HostSightings),
 }
@@ -309,9 +318,10 @@ impl Findings {
             | ArtifactKind::TrackingId
             | ArtifactKind::Cryptocurrency => Findings::Sightings(Sightings::new()),
             ArtifactKind::InlineFavicon => Findings::InlineFavicons(InlineFavicons::new()),
-            ArtifactKind::ServerBanner | ArtifactKind::CookieName => {
-                Findings::HostSightings(HostSightings::new())
-            }
+            ArtifactKind::ServerBanner
+            | ArtifactKind::CookieName
+            | ArtifactKind::Hhhash
+            | ArtifactKind::IpAddress => Findings::HostSightings(HostSightings::new()),
         }
     }
 

@@ -19,7 +19,7 @@
 //   page:<id>:<kind>      set   the Page's Artifacts of that kind
 //
 // For a kind with Host Sightings, describing the server (`server-banner`,
-// `cookie-name`):
+// `cookie-name`, `hhhash`, `ip-address`):
 //
 //   <kind>:<artifact>     set   `<day> <host>`, one per Host Sighting
 //   host:<host>:<kind>    set   `<day> <artifact>`, the Host's Artifacts of
@@ -39,7 +39,9 @@
 // `<artifact>` is an onion address, a favicon URL, the SHA-256 of an inline
 // favicon, a tracking identifier, a cryptocurrency address after its
 // currency (`cryptocurrency:bitcoin:<address>`), a server banner after its
-// header (`server-banner:server:nginx`), or a cookie name.
+// header (`server-banner:server:nginx`), a cookie name, a hash of header names
+// (`hhhash:hhh:2:<sha256>`), or an IP address, whose IPv6 form holds `:` too
+// (`ip-address:2001:db8::1`).
 //
 // One Page Sighting is one Page in an Artifact's set: a Page is one URL in
 // one Shard, so they are deduplicated on `(page_url, shard)` by the set

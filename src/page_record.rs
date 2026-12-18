@@ -11,8 +11,10 @@
 // record is an HTTP response: which ones are HTML pages, and the charset
 // each is read in (`charset`), is decided here too.
 //
-// Both hold the headers the server answered with, one as lines, the other
-// as JSON: `PageRecord::response_headers` gives the same list for either.
+// Both hold what is known of the server: the headers it answered with, the
+// address it was reached at and the protocols spoken. One has them as lines,
+// the other as JSON: `PageRecord::response_headers`, `ip_address`,
+// `protocols` and `status_version` give the same for either.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -85,7 +87,8 @@ impl<'a> PageRecord<'a> {
                 .map(|(http_headers, _)| header_lines(http_headers).collect())
                 .unwrap_or_default(),
             PageRecord::Wat(metadata) => metadata
-                .headers()
+                .answer()
+                .headers
                 .iter()
                 .map(|(name, value)| ResponseHeader {
                     name: name.as_bytes(),
@@ -94,6 +97,44 @@ impl<'a> PageRecord<'a> {
                 .collect(),
             PageRecord::Wet(_) => Vec::new(),
         }
+    }
+
+    /// The `WARC-IP-Address` of the response, as written: the address the
+    /// crawler connected to. `None` if the response has none (CC-NEWS writes
+    /// it on the `request` record only), and for a WET record.
+    pub fn ip_address(&self) -> Option<&[u8]> {
+        match self {
+            PageRecord::Warc(response) => response.ip_address,
+            PageRecord::Wat(metadata) => metadata.ip_address.as_deref().map(str::as_bytes),
+            PageRecord::Wet(_) => None,
+        }
+    }
+
+    /// The `WARC-Protocol` values of the response, in order: `h2` then
+    /// `tls/1.3`. None in CC-NEWS, in CC-MAIN before mid-2024, and for a WET
+    /// record.
+    pub fn protocols(&self) -> Vec<&[u8]> {
+        match self {
+            PageRecord::Warc(response) => response.protocols.clone(),
+            PageRecord::Wat(metadata) => metadata.protocols.iter().map(|p| p.as_bytes()).collect(),
+            PageRecord::Wet(_) => Vec::new(),
+        }
+    }
+
+    /// The version the status line starts with, such as `HTTP/1.1`. The
+    /// crawler writes that one for an HTTP/2 answer too: `protocols` tells
+    /// them apart. `None` if there is none, and for a WET record.
+    pub fn status_version(&self) -> Option<&[u8]> {
+        let version = match self {
+            // `split` always gives a first item, if only an empty one.
+            PageRecord::Warc(response) => response
+                .http_response
+                .split(u8::is_ascii_whitespace)
+                .next()?,
+            PageRecord::Wat(metadata) => metadata.answer().version.as_deref()?.as_bytes(),
+            PageRecord::Wet(_) => return None,
+        };
+        (!version.is_empty()).then_some(version)
     }
 }
 
@@ -110,7 +151,7 @@ pub struct ResponseHeader<'a> {
 }
 
 /// A WARC `response` record: page URL, crawl date, the type Common Crawl
-/// identified and the full HTTP response.
+/// identified, how the server was reached and the full HTTP response.
 pub struct WarcResponse<'a> {
     /// The `WARC-Target-URI` header.
     pub page_url: &'a str,
@@ -120,6 +161,10 @@ pub struct WarcResponse<'a> {
     /// detected from the HTTP body's bytes, such as `text/html`. `None`
     /// when the record has none (CC-NEWS writes none).
     pub identified_payload_type: Option<&'a [u8]>,
+    /// The `WARC-IP-Address` header; `None` when the record has none.
+    pub ip_address: Option<&'a [u8]>,
+    /// The `WARC-Protocol` headers' values, in order.
+    pub protocols: Vec<&'a [u8]>,
     /// The complete HTTP response: status line, headers, blank line, body.
     pub http_response: &'a [u8],
 }
@@ -205,8 +250,9 @@ pub struct WetConversion<'a> {
 }
 
 /// A WAT `metadata` record made from a WARC `response` record: page URL,
-/// crawl date, the record's JSON, the `<head>` tags ia-web-commons parsed
-/// from the page, and the response's headers once asked for.
+/// crawl date, how the server was reached, the record's JSON, the `<head>`
+/// tags ia-web-commons parsed from the page, and the response's status line
+/// and headers once asked for.
 pub struct WatMetadata<'a> {
     /// The `WARC-Target-URI` header, the same as the response's.
     pub page_url: &'a str,
@@ -214,6 +260,12 @@ pub struct WatMetadata<'a> {
     /// `WARC-Date`. The WAT record's `WARC-Date` is when the WAT was
     /// generated, not when the page was crawled.
     pub date: Cow<'a, str>,
+    /// `Envelope.WARC-Header-Metadata.WARC-IP-Address`, copied from the
+    /// response.
+    pub ip_address: Option<Cow<'a, str>>,
+    /// `Envelope.WARC-Header-Metadata.WARC-Protocol`: a string in the JSON,
+    /// or an array when the response has several.
+    pub protocols: Vec<Cow<'a, str>>,
     /// The whole JSON document, as bytes: onions, tracking identifiers and
     /// cryptocurrency addresses are searched in it directly, wherever they
     /// sit (HTTP headers, link URLs and texts, `<meta>` contents).
@@ -221,9 +273,9 @@ pub struct WatMetadata<'a> {
     /// `Envelope.Payload-Metadata.HTTP-Response-Metadata.HTML-Metadata.Head`;
     /// `None` when the response is not an HTML page.
     pub head: Option<Head<'a>>,
-    /// The HTTP headers, read from `json` the first time they are asked for
-    /// (`headers`).
-    headers: OnceCell<WatHeaders<'a>>,
+    /// The HTTP status line and headers, read from `json` the first time
+    /// they are asked for (`answer`).
+    answer: OnceCell<WatAnswer<'a>>,
 }
 
 /// Finds `"WARC-Type":"response"`, which only the JSON of records made
@@ -271,14 +323,17 @@ impl<'a> WatMetadata<'a> {
         Some(WatMetadata {
             page_url,
             date: envelope.warc_header.date,
+            // The last one, as the record parsers keep of a WARC record.
+            ip_address: envelope.warc_header.ip_address.into_values().pop(),
+            protocols: envelope.warc_header.protocols.into_values(),
             json,
             head,
-            headers: OnceCell::new(),
+            answer: OnceCell::new(),
         })
     }
 
-    /// The HTTP headers, `(name, value)`, in document order; none if they
-    /// can't be read.
+    /// The HTTP status line's version and the headers, in document order;
+    /// nothing if they can't be read.
     ///
     /// ## `OnceCell`: parsed when needed, and once
     ///
@@ -289,14 +344,20 @@ impl<'a> WatMetadata<'a> {
     /// other kinds their page. `get_or_init` fills the cell through a shared
     /// `&self` on the first call, and only reads it afterwards: two kinds
     /// asking parse once.
-    fn headers(&self) -> &[(Cow<'a, str>, Cow<'a, str>)] {
-        let headers = self.headers.get_or_init(|| {
-            serde_json::from_slice::<WatHeadersJson<'a>>(self.json)
-                .ok()
-                .and_then(|record| record.envelope.payload.http_response.headers)
+    fn answer(&self) -> &WatAnswer<'a> {
+        self.answer.get_or_init(|| {
+            serde_json::from_slice::<WatAnswerJson<'a>>(self.json)
+                .map(|record| {
+                    let response = record.envelope.payload.http_response;
+                    WatAnswer {
+                        version: response
+                            .message
+                            .and_then(|message| message.version.into_values().pop()),
+                        headers: response.headers.unwrap_or_default().0,
+                    }
+                })
                 .unwrap_or_default()
-        });
-        &headers.0
+        })
     }
 
     /// The JSON in two parts, before and after the Page's own URL, for the
@@ -377,6 +438,10 @@ struct WarcHeaderMetadata<'a> {
     warc_type: Cow<'a, str>,
     #[serde(rename = "WARC-Date", borrow)]
     date: Cow<'a, str>,
+    #[serde(rename = "WARC-IP-Address", borrow, default)]
+    ip_address: HeaderValue<'a>,
+    #[serde(rename = "WARC-Protocol", borrow, default)]
+    protocols: HeaderValue<'a>,
 }
 
 #[derive(Deserialize)]
@@ -391,31 +456,49 @@ struct HttpResponseMetadata<'a> {
     html: Option<HtmlMetadata<'a>>,
 }
 
-/// The path down to the HTTP headers,
-/// `Envelope.Payload-Metadata.HTTP-Response-Metadata.Headers`, read on its
-/// own (`WatMetadata::headers`).
+/// What the server answered, as `WatMetadata::answer` keeps it.
+#[derive(Default)]
+struct WatAnswer<'a> {
+    /// The version in the status line, `HTTP/1.1`.
+    version: Option<Cow<'a, str>>,
+    /// The headers, `(name, value)`, in document order.
+    headers: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+}
+
+/// The path down to the HTTP status line and headers, `Response-Message` and
+/// `Headers` in `Envelope.Payload-Metadata.HTTP-Response-Metadata`, read on
+/// its own (`WatMetadata::answer`).
 #[derive(Deserialize)]
-struct WatHeadersJson<'a> {
+struct WatAnswerJson<'a> {
     #[serde(rename = "Envelope", borrow)]
-    envelope: HeadersEnvelope<'a>,
+    envelope: AnswerEnvelope<'a>,
 }
 
 #[derive(Deserialize)]
-struct HeadersEnvelope<'a> {
+struct AnswerEnvelope<'a> {
     #[serde(rename = "Payload-Metadata", borrow)]
-    payload: HeadersPayload<'a>,
+    payload: AnswerPayload<'a>,
 }
 
 #[derive(Deserialize)]
-struct HeadersPayload<'a> {
+struct AnswerPayload<'a> {
     #[serde(rename = "HTTP-Response-Metadata", borrow)]
-    http_response: HeadersResponse<'a>,
+    http_response: AnswerResponse<'a>,
 }
 
 #[derive(Deserialize)]
-struct HeadersResponse<'a> {
+struct AnswerResponse<'a> {
+    #[serde(rename = "Response-Message", borrow)]
+    message: Option<ResponseMessage<'a>>,
     #[serde(rename = "Headers", borrow)]
     headers: Option<WatHeaders<'a>>,
+}
+
+/// The status line, in parts.
+#[derive(Deserialize)]
+struct ResponseMessage<'a> {
+    #[serde(rename = "Version", borrow, default)]
+    version: HeaderValue<'a>,
 }
 
 /// The HTTP headers of a WAT record, `(name, value)`, in document order.
@@ -447,14 +530,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for WatHeaders<'a> {
 
             fn visit_map<M: MapAccess<'de>>(self, mut members: M) -> Result<Self::Value, M::Error> {
                 let mut headers = Vec::new();
-                while let Some((Text(name), value)) = members.next_entry()? {
-                    match value {
-                        HeaderValue::One(Text(value)) => headers.push((name, value)),
-                        HeaderValue::Several(values) => {
-                            headers.extend(values.into_iter().map(|Text(v)| (name.clone(), v)));
-                        }
-                        HeaderValue::Other(_) => {}
-                    }
+                while let Some((Text(name), value)) = members.next_entry::<Text, HeaderValue>()? {
+                    let values = value.into_values();
+                    headers.extend(values.into_iter().map(|value| (name.clone(), value)));
                 }
                 Ok(WatHeaders(headers))
             }
@@ -464,7 +542,8 @@ impl<'de: 'a, 'a> Deserialize<'de> for WatHeaders<'a> {
     }
 }
 
-/// The value of one member of `Headers`.
+/// The value of one header, of the HTTP response (`Headers`) or of the WARC
+/// record (`WARC-Protocol`).
 ///
 /// `#[serde(untagged)]`: nothing in the JSON names the variant, so `serde`
 /// tries each in turn and keeps the first that fits. `Other` fits
@@ -477,6 +556,24 @@ enum HeaderValue<'a> {
     /// A header sent several times: one member, holding its values.
     Several(#[serde(borrow)] Vec<Text<'a>>),
     Other(IgnoredAny),
+}
+
+/// The value of an absent header: `#[serde(default)]` calls it.
+impl Default for HeaderValue<'_> {
+    fn default() -> Self {
+        HeaderValue::Other(IgnoredAny)
+    }
+}
+
+impl<'a> HeaderValue<'a> {
+    /// The header's values, in order: none for an unexpected type.
+    fn into_values(self) -> Vec<Cow<'a, str>> {
+        match self {
+            HeaderValue::One(Text(value)) => vec![value],
+            HeaderValue::Several(values) => values.into_iter().map(|Text(value)| value).collect(),
+            HeaderValue::Other(_) => Vec::new(),
+        }
+    }
 }
 
 /// A JSON string borrowed from the input when it has no escape. A `Cow`
@@ -626,6 +723,8 @@ mod tests {
             page_url: "https://example.com/",
             date: "2025-01-01T00:00:00Z",
             identified_payload_type: None,
+            ip_address: None,
+            protocols: Vec::new(),
             http_response: http_response.as_bytes(),
         };
         response.html_page().map(|page| page.body.to_vec())

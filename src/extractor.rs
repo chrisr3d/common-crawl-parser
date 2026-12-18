@@ -5,6 +5,8 @@
 // which kinds are in the list, so adding an Artifact kind means writing one
 // more `impl Extractor`, without touching the parsing loop.
 
+use std::net::IpAddr;
+
 use clap::ValueEnum;
 use regex::bytes::Regex;
 
@@ -13,6 +15,7 @@ use crate::artifact::{
     add_host_sightings, add_sightings,
 };
 use crate::cryptocurrency_search::search_addresses;
+use crate::hhhash::{HttpVersion, hhhash};
 use crate::inline_favicon::{InlineFavicon, InlineFavicons, sha256_hex};
 use crate::onion_search::SuffixFinder;
 use crate::page_record::PageRecord;
@@ -492,6 +495,87 @@ impl Extractor for CookieNameExtractor {
             .map(str::to_string)
             .collect();
         add_host_sightings(&mut self.sightings, found, record);
+    }
+
+    fn artifact_count(&self) -> usize {
+        self.sightings.len()
+    }
+
+    fn into_findings(self: Box<Self>) -> Findings {
+        Findings::HostSightings(self.sightings)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header hashes and IP addresses
+// ---------------------------------------------------------------------------
+
+/// Finds the HHHash of each response: a hash of its header names, in order,
+/// the same for servers of one make set up alike (`hhhash`).
+#[derive(Default)]
+pub struct HhhashExtractor {
+    sightings: HostSightings,
+}
+
+impl HhhashExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Extractor for HhhashExtractor {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::Hhhash
+    }
+
+    fn extract(&mut self, record: &PageRecord<'_>, _shard: &Shard) {
+        // No version, no hash: it is part of the value.
+        let found = HttpVersion::of(&record.protocols(), record.status_version())
+            .and_then(|version| hhhash(&record.response_headers(), version));
+        // An `Option` is an iterator of zero or one item.
+        add_host_sightings(&mut self.sightings, found.into_iter().collect(), record);
+    }
+
+    fn artifact_count(&self) -> usize {
+        self.sightings.len()
+    }
+
+    fn into_findings(self: Box<Self>) -> Findings {
+        Findings::HostSightings(self.sightings)
+    }
+}
+
+/// `written` in the one spelling its address has: `2001:DB8:0:0:0:0:0:1` and
+/// `2001:db8::1` are the same. `None` if it is no address.
+///
+/// `parse` reads any `FromStr` type, here `IpAddr`, an `enum` of the two
+/// versions; its `Display` writes the short form of RFC 5952.
+fn canonical_address(written: &[u8]) -> Option<String> {
+    let address: IpAddr = std::str::from_utf8(written).ok()?.parse().ok()?;
+    Some(address.to_string())
+}
+
+/// Finds the addresses the crawler reached servers at. The crawler wrote
+/// them down as it connected: no name is resolved here.
+#[derive(Default)]
+pub struct IpAddressExtractor {
+    sightings: HostSightings,
+}
+
+impl IpAddressExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Extractor for IpAddressExtractor {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::IpAddress
+    }
+
+    fn extract(&mut self, record: &PageRecord<'_>, _shard: &Shard) {
+        let found = record.ip_address().and_then(canonical_address);
+        add_host_sightings(&mut self.sightings, found.into_iter().collect(), record);
     }
 
     fn artifact_count(&self) -> usize {

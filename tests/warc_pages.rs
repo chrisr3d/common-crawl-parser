@@ -74,7 +74,9 @@ fn found_in(test_name: &str, archive: &[u8]) -> Found {
                             | ArtifactKind::TrackingId
                             | ArtifactKind::Cryptocurrency
                             | ArtifactKind::ServerBanner
-                            | ArtifactKind::CookieName => {
+                            | ArtifactKind::CookieName
+                            | ArtifactKind::Hhhash
+                            | ArtifactKind::IpAddress => {
                                 unreachable!("no {kind} extractor finding Sightings is built above")
                             }
                         };
