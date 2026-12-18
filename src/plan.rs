@@ -246,7 +246,9 @@ impl Error for PlanError {}
 mod tests {
     use super::*;
     use crate::format::Dataset;
-    use ArtifactKind::{Cryptocurrency, Favicon, InlineFavicon, Onion, TrackingId};
+    use ArtifactKind::{
+        CookieName, Cryptocurrency, Favicon, InlineFavicon, Onion, ServerBanner, TrackingId,
+    };
     use Format::{Warc, Wat, Wet};
 
     // The real requirement tables.
@@ -332,6 +334,17 @@ mod tests {
                 (Cryptocurrency, set(&[Wat, Wet]))
             ]
         );
+    }
+
+    #[test]
+    fn kinds_describing_the_server_are_read_from_wat_and_never_from_wet() {
+        let kinds = [ServerBanner, CookieName];
+        let plan = Plan::new(Dataset::CcMain, &kinds, Some(set(&[Wat, Wet]))).unwrap();
+        assert_eq!(
+            reads(&plan),
+            [(ServerBanner, set(&[Wat])), (CookieName, set(&[Wat]))]
+        );
+        assert!(Plan::new(Dataset::CcMain, &kinds, Some(set(&[Wet]))).is_err());
     }
 
     #[test]

@@ -9,7 +9,8 @@ use clap::ValueEnum;
 use regex::bytes::Regex;
 
 use crate::artifact::{
-    ArtifactEntry, ArtifactKind, Findings, Shard, Sighting, Sightings, add_sightings,
+    ArtifactEntry, ArtifactKind, Findings, HostSightings, Shard, Sighting, Sightings,
+    add_host_sightings, add_sightings,
 };
 use crate::cryptocurrency_search::search_addresses;
 use crate::inline_favicon::{InlineFavicon, InlineFavicons, sha256_hex};
@@ -386,5 +387,118 @@ impl Extractor for CryptocurrencyExtractor {
 
     fn into_findings(self: Box<Self>) -> Findings {
         Findings::Sightings(self.sightings)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server banners and cookie names
+// ---------------------------------------------------------------------------
+
+/// The headers in which a server names its software, spelled as the Artifact
+/// spells them: servers write them in any case.
+const BANNER_HEADERS: [&str; 2] = ["server", "x-powered-by"];
+
+/// Longest banner or cookie name kept, in bytes. Longer ones are no product
+/// or name, but data put in the header, different on every page.
+const MAX_VALUE_BYTES: usize = 256;
+
+/// `value` as an Artifact holds it: the text without the whitespace around
+/// it. `None` if that is empty, too long or not UTF-8.
+fn header_text(value: &[u8]) -> Option<&str> {
+    let value = value.trim_ascii();
+    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+        return None;
+    }
+    // `ok` turns the `Result` into an `Option`, dropping the error.
+    std::str::from_utf8(value).ok()
+}
+
+/// Finds the software servers name in their `Server` and `X-Powered-By`
+/// headers. The Artifact starts with the header's name: `nginx` can be the
+/// value of either.
+#[derive(Default)]
+pub struct ServerBannerExtractor {
+    sightings: HostSightings,
+}
+
+impl ServerBannerExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Extractor for ServerBannerExtractor {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::ServerBanner
+    }
+
+    /// The Shard is not kept: a Host Sighting has none.
+    fn extract(&mut self, record: &PageRecord<'_>, _shard: &Shard) {
+        let found = record
+            .response_headers()
+            .iter()
+            .filter_map(|header| {
+                let name = BANNER_HEADERS
+                    .iter()
+                    .find(|name| header.name.eq_ignore_ascii_case(name.as_bytes()))?;
+                Some(format!("{name}:{}", header_text(header.value)?))
+            })
+            .collect();
+        add_host_sightings(&mut self.sightings, found, record);
+    }
+
+    fn artifact_count(&self) -> usize {
+        self.sightings.len()
+    }
+
+    fn into_findings(self: Box<Self>) -> Findings {
+        Findings::HostSightings(self.sightings)
+    }
+}
+
+/// The name of the cookie a `Set-Cookie` header sets, `sid` in
+/// `sid=1; Path=/`. `None` without a `=` before the first `;`: the one in
+/// `flag; Path=/` is an attribute's.
+fn cookie_name(set_cookie: &[u8]) -> Option<&str> {
+    let cookie = set_cookie.split(|&b| b == b';').next()?;
+    let equals = memchr::memchr(b'=', cookie)?;
+    header_text(&cookie[..equals])
+}
+
+/// Finds the names of the cookies servers set. A name often tells the
+/// software that chose it; the value is the visitor's, and is not kept.
+#[derive(Default)]
+pub struct CookieNameExtractor {
+    sightings: HostSightings,
+}
+
+impl CookieNameExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Extractor for CookieNameExtractor {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::CookieName
+    }
+
+    fn extract(&mut self, record: &PageRecord<'_>, _shard: &Shard) {
+        let found = record
+            .response_headers()
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case(b"set-cookie"))
+            .filter_map(|header| cookie_name(header.value))
+            .map(str::to_string)
+            .collect();
+        add_host_sightings(&mut self.sightings, found, record);
+    }
+
+    fn artifact_count(&self) -> usize {
+        self.sightings.len()
+    }
+
+    fn into_findings(self: Box<Self>) -> Findings {
+        Findings::HostSightings(self.sightings)
     }
 }

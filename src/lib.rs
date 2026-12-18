@@ -47,15 +47,21 @@ pub mod warc_parser;
 
 // Re-exports: the types callers need most, importable from the crate root
 // (`cc_extract::Sighting` rather than `cc_extract::artifact::Sighting`).
-pub use artifact::{ArtifactKind, Findings, Shard, Sighting, Sightings, merge_sightings};
+pub use artifact::{
+    ArtifactKind, Findings, HostSighting, HostSightings, Shard, Sighting, Sightings,
+    merge_sightings,
+};
 use bandwidth::BandwidthCap;
 pub use extractor::{
-    CryptocurrencyExtractor, Extractor, FaviconExtractor, InlineFaviconExtractor, OnionEngine,
-    OnionExtractor, TrackingIdExtractor,
+    CookieNameExtractor, CryptocurrencyExtractor, Extractor, FaviconExtractor,
+    InlineFaviconExtractor, OnionEngine, OnionExtractor, ServerBannerExtractor,
+    TrackingIdExtractor,
 };
 pub use format::{ArchivePath, Dataset, Format, FormatSet};
 pub use inline_favicon::{InlineFavicon, InlineFavicons};
-pub use page_record::{HtmlPage, PageRecord, WarcResponse, WatMetadata, WetConversion};
+pub use page_record::{
+    HtmlPage, PageRecord, ResponseHeader, WarcResponse, WatMetadata, WetConversion,
+};
 pub use plan::{FormatRequirement, Plan, PlanError};
 pub use store::{KvrocksStore, StoreAddress};
 

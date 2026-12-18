@@ -72,7 +72,9 @@ fn found_in(test_name: &str, archive: &[u8]) -> Found {
                             ArtifactKind::Favicon => &mut found.favicons,
                             ArtifactKind::InlineFavicon
                             | ArtifactKind::TrackingId
-                            | ArtifactKind::Cryptocurrency => {
+                            | ArtifactKind::Cryptocurrency
+                            | ArtifactKind::ServerBanner
+                            | ArtifactKind::CookieName => {
                                 unreachable!("no {kind} extractor finding Sightings is built above")
                             }
                         };
@@ -83,6 +85,9 @@ fn found_in(test_name: &str, archive: &[u8]) -> Found {
                                 (artifact, urls.collect())
                             })
                             .collect();
+                    }
+                    Findings::HostSightings(_) => {
+                        unreachable!("no extractor finding Host Sightings is built above")
                     }
                     Findings::InlineFavicons(favicons) => {
                         found.inline_favicons = favicons

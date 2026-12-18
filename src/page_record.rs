@@ -10,12 +10,18 @@
 // into `WatMetadata`, and every extractor reads the parsed fields. A WARC
 // record is an HTTP response: which ones are HTML pages, and the charset
 // each is read in (`charset`), is decided here too.
+//
+// Both hold the headers the server answered with, one as lines, the other
+// as JSON: `PageRecord::response_headers` gives the same list for either.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::fmt;
 use std::sync::LazyLock;
 
 use memchr::memmem;
 use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use crate::charset::Charset;
 
@@ -67,6 +73,40 @@ impl<'a> PageRecord<'a> {
             PageRecord::Wet(conversion) => conversion.date,
         }
     }
+
+    /// The headers of the HTTP response, in order; none for a WET record,
+    /// which keeps only the page's text.
+    ///
+    /// The list borrows from `self`, like `date`: a WAT header written with
+    /// an escape is a string the record owns.
+    pub fn response_headers(&self) -> Vec<ResponseHeader<'_>> {
+        match self {
+            PageRecord::Warc(response) => split_http_response(response.http_response)
+                .map(|(http_headers, _)| header_lines(http_headers).collect())
+                .unwrap_or_default(),
+            PageRecord::Wat(metadata) => metadata
+                .headers()
+                .iter()
+                .map(|(name, value)| ResponseHeader {
+                    name: name.as_bytes(),
+                    value: value.as_bytes().trim_ascii(),
+                })
+                .collect(),
+            PageRecord::Wet(_) => Vec::new(),
+        }
+    }
+}
+
+/// One header of an HTTP response. A header sent twice is two of them.
+///
+/// Bytes, not text: HTTP doesn't say which charset a value is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseHeader<'a> {
+    /// The name as the server wrote it, `Server` or `server`: names are to
+    /// be compared ignoring case.
+    pub name: &'a [u8],
+    /// The value as written, less the whitespace around it.
+    pub value: &'a [u8],
 }
 
 /// A WARC `response` record: page URL, crawl date, the type Common Crawl
@@ -165,8 +205,8 @@ pub struct WetConversion<'a> {
 }
 
 /// A WAT `metadata` record made from a WARC `response` record: page URL,
-/// crawl date, the record's JSON, and the `<head>` tags ia-web-commons
-/// parsed from the page.
+/// crawl date, the record's JSON, the `<head>` tags ia-web-commons parsed
+/// from the page, and the response's headers once asked for.
 pub struct WatMetadata<'a> {
     /// The `WARC-Target-URI` header, the same as the response's.
     pub page_url: &'a str,
@@ -181,6 +221,9 @@ pub struct WatMetadata<'a> {
     /// `Envelope.Payload-Metadata.HTTP-Response-Metadata.HTML-Metadata.Head`;
     /// `None` when the response is not an HTML page.
     pub head: Option<Head<'a>>,
+    /// The HTTP headers, read from `json` the first time they are asked for
+    /// (`headers`).
+    headers: OnceCell<WatHeaders<'a>>,
 }
 
 /// Finds `"WARC-Type":"response"`, which only the JSON of records made
@@ -230,7 +273,30 @@ impl<'a> WatMetadata<'a> {
             date: envelope.warc_header.date,
             json,
             head,
+            headers: OnceCell::new(),
         })
+    }
+
+    /// The HTTP headers, `(name, value)`, in document order; none if they
+    /// can't be read.
+    ///
+    /// ## `OnceCell`: parsed when needed, and once
+    ///
+    /// Read apart from the rest, for two reasons. A run without a kind
+    /// reading headers never pays for them; and headers that aren't text
+    /// (half of a surrogate pair is valid JSON syntax) give an empty list
+    /// here, where they would fail the whole record in `parse` and lose the
+    /// other kinds their page. `get_or_init` fills the cell through a shared
+    /// `&self` on the first call, and only reads it afterwards: two kinds
+    /// asking parse once.
+    fn headers(&self) -> &[(Cow<'a, str>, Cow<'a, str>)] {
+        let headers = self.headers.get_or_init(|| {
+            serde_json::from_slice::<WatHeadersJson<'a>>(self.json)
+                .ok()
+                .and_then(|record| record.envelope.payload.http_response.headers)
+                .unwrap_or_default()
+        });
+        &headers.0
     }
 
     /// The JSON in two parts, before and after the Page's own URL, for the
@@ -325,6 +391,100 @@ struct HttpResponseMetadata<'a> {
     html: Option<HtmlMetadata<'a>>,
 }
 
+/// The path down to the HTTP headers,
+/// `Envelope.Payload-Metadata.HTTP-Response-Metadata.Headers`, read on its
+/// own (`WatMetadata::headers`).
+#[derive(Deserialize)]
+struct WatHeadersJson<'a> {
+    #[serde(rename = "Envelope", borrow)]
+    envelope: HeadersEnvelope<'a>,
+}
+
+#[derive(Deserialize)]
+struct HeadersEnvelope<'a> {
+    #[serde(rename = "Payload-Metadata", borrow)]
+    payload: HeadersPayload<'a>,
+}
+
+#[derive(Deserialize)]
+struct HeadersPayload<'a> {
+    #[serde(rename = "HTTP-Response-Metadata", borrow)]
+    http_response: HeadersResponse<'a>,
+}
+
+#[derive(Deserialize)]
+struct HeadersResponse<'a> {
+    #[serde(rename = "Headers", borrow)]
+    headers: Option<WatHeaders<'a>>,
+}
+
+/// The HTTP headers of a WAT record, `(name, value)`, in document order.
+///
+/// ## A hand-written `Deserialize`
+///
+/// WAT writes them as one JSON object. `serde` reads an object into a
+/// struct, whose fields must be known beforehand, or into a map, which
+/// forgets the order of the members (`HashMap`) or sorts them (`BTreeMap`).
+/// To keep the order, the `Visitor` below receives the members one by one,
+/// as the parser meets them, and appends them to a `Vec`.
+#[derive(Default)]
+struct WatHeaders<'a>(Vec<(Cow<'a, str>, Cow<'a, str>)>);
+
+/// `'de` is the lifetime of the JSON being read. `'de: 'a` (`'de` outlives
+/// `'a`) lets the headers borrow from it.
+impl<'de: 'a, 'a> Deserialize<'de> for WatHeaders<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// What to do with each JSON value: only an object is expected, so
+        /// only `visit_map` is written, and any other value is an error.
+        struct HeadersVisitor;
+
+        impl<'de> Visitor<'de> for HeadersVisitor {
+            type Value = WatHeaders<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of HTTP headers")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut members: M) -> Result<Self::Value, M::Error> {
+                let mut headers = Vec::new();
+                while let Some((Text(name), value)) = members.next_entry()? {
+                    match value {
+                        HeaderValue::One(Text(value)) => headers.push((name, value)),
+                        HeaderValue::Several(values) => {
+                            headers.extend(values.into_iter().map(|Text(v)| (name.clone(), v)));
+                        }
+                        HeaderValue::Other(_) => {}
+                    }
+                }
+                Ok(WatHeaders(headers))
+            }
+        }
+
+        deserializer.deserialize_map(HeadersVisitor)
+    }
+}
+
+/// The value of one member of `Headers`.
+///
+/// `#[serde(untagged)]`: nothing in the JSON names the variant, so `serde`
+/// tries each in turn and keeps the first that fits. `Other` fits
+/// everything: a value of an unexpected type is passed over, and the other
+/// headers kept.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HeaderValue<'a> {
+    One(#[serde(borrow)] Text<'a>),
+    /// A header sent several times: one member, holding its values.
+    Several(#[serde(borrow)] Vec<Text<'a>>),
+    Other(IgnoredAny),
+}
+
+/// A JSON string borrowed from the input when it has no escape. A `Cow`
+/// that is not a field, such as an object's name or an array's element, has
+/// no place for `#[serde(borrow)]`: this newtype gives it one.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
 #[derive(Deserialize)]
 struct HtmlMetadata<'a> {
     #[serde(rename = "Head", borrow)]
@@ -391,6 +551,28 @@ pub struct Meta<'a> {
 fn split_http_response(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let separator = memmem::find(data, b"\r\n\r\n")?;
     Some((&data[..separator], &data[separator + 4..]))
+}
+
+/// The headers in `http_headers`, the part of an HTTP response before its
+/// blank line, whose first line is the status line.
+///
+/// A line without a `:`, or with nothing before it, is no header. Nor is one
+/// starting with a space or a tab: it continues the value of the line above
+/// (*folding*, dropped from HTTP since), and that value is cut at its first
+/// line.
+fn header_lines(http_headers: &[u8]) -> impl Iterator<Item = ResponseHeader<'_>> {
+    http_headers
+        .split(|&b| b == b'\n')
+        .skip(1)
+        .filter(|line| !line.starts_with(b" ") && !line.starts_with(b"\t"))
+        .filter_map(|line| {
+            let colon = memchr::memchr(b':', line).filter(|&colon| colon > 0)?;
+            Some(ResponseHeader {
+                name: &line[..colon],
+                // The `\r` ending the line is trimmed too.
+                value: line[colon + 1..].trim_ascii(),
+            })
+        })
 }
 
 /// Whether a type Common Crawl identified is an HTML page's: exactly

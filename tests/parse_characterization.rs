@@ -14,10 +14,10 @@
 #[allow(dead_code)]
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use cc_extract::{Format, OnionEngine, Shard, Sighting, Transport};
+use cc_extract::{Format, HostSighting, OnionEngine, Shard, Sighting, Transport};
 use common::{
     Snapshot, WarcBuilder, assert_all_agree, http_response, parse, parse_with_every_combination,
     write_archive,
@@ -26,7 +26,7 @@ use common::{
 /// File name of the fixture Archive.
 const ARCHIVE_NAME: &str = "CC-MAIN-20250101000000-20250101010101-00000.warc.gz";
 
-/// The fixture's Shard. Every Sighting records it.
+/// The fixture's Shard. Every Page Sighting records it.
 fn shard() -> Shard {
     Shard::from_archive_name(ARCHIVE_NAME)
 }
@@ -73,6 +73,9 @@ const WRONG_CHECKSUM: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb";
 const UPPERCASE_BECH32: &str = "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4";
 /// In page C too (EIP-55).
 const ETHEREUM: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+
+/// In the `Server` header of pages A and C, and C's `X-Powered-By`.
+const BANNER: &str = "Example/1.0 (Unix)";
 
 /// Page A: HTML with three favicon tags and most of the onions.
 const PAGE_A: &str = "https://example.com/blog/post.html";
@@ -144,6 +147,9 @@ Donate: {UPPERCASE_BECH32} or {ETHEREUM}
             &http_response(
                 &[
                     ("Content-Type", "text/html; charset=utf-8"),
+                    ("Server", BANNER),
+                    ("Set-Cookie", "sid=1; Path=/"),
+                    ("Set-Cookie", "lang=en"),
                     (
                         "Onion-Location",
                         &format!("http://{HEADER_V3}/blog/post.html"),
@@ -180,7 +186,15 @@ Donate: {UPPERCASE_BECH32} or {ETHEREUM}
         .response(
             PAGE_C,
             DATE_C,
-            &http_response(&[("Content-Type", "text/plain")], &page_c),
+            &http_response(
+                &[
+                    ("Content-Type", "text/plain"),
+                    ("server", BANNER),
+                    ("X-Powered-By", BANNER),
+                    ("Set-Cookie", "sid=2"),
+                ],
+                &page_c,
+            ),
         )
         .metadata(PAGE_C, DATE_C, "fetchTimeMs: 95\r\n")
         .response(
@@ -215,6 +229,19 @@ fn expected_snapshot() -> Snapshot {
         pairs
             .into_iter()
             .map(|(key, sightings)| (key.to_string(), sightings))
+            .collect::<BTreeMap<_, _>>()
+    };
+    // Every page was crawled on the same day.
+    let on_hosts = |pairs: &[(&str, &[&str])]| {
+        pairs
+            .iter()
+            .map(|(artifact, hosts)| {
+                let sightings = hosts.iter().map(|host| HostSighting {
+                    day: "2025-01-01".to_string(),
+                    host: host.to_string(),
+                });
+                (artifact.to_string(), sightings.collect::<BTreeSet<_>>())
+            })
             .collect::<BTreeMap<_, _>>()
     };
 
@@ -263,6 +290,15 @@ fn expected_snapshot() -> Snapshot {
                 on_c(),
             ),
             (&format!("ethereum:{ETHEREUM}"), on_c()),
+        ]),
+        // Read from every response, whatever its `Content-Type`.
+        server_banners: on_hosts(&[
+            ("server:Example/1.0 (Unix)", &["example.com", "example.net"]),
+            ("x-powered-by:Example/1.0 (Unix)", &["example.net"]),
+        ]),
+        cookie_names: on_hosts(&[
+            ("sid", &["example.com", "example.net"]),
+            ("lang", &["example.com"]),
         ]),
     }
 }

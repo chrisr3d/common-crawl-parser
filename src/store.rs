@@ -8,12 +8,25 @@
 // ## Keys
 //
 // Kinds are named as on the command line (`onion`, `inline-favicon`,
-// `tracking-id`):
+// `tracking-id`). For every kind:
+//
+//   artifacts:<kind>      set   every Artifact of the kind
+//
+// For a kind with Page Sightings, found in what a page holds:
 //
 //   page:<id>             hash  `page_url`, `date`, `shard` of one Page
 //   <kind>:<artifact>     set   ids of the Pages the Artifact was seen on
 //   page:<id>:<kind>      set   the Page's Artifacts of that kind
-//   artifacts:<kind>      set   every Artifact of the kind
+//
+// For a kind with Host Sightings, describing the server (`server-banner`,
+// `cookie-name`):
+//
+//   <kind>:<artifact>     set   `<day> <host>`, one per Host Sighting
+//   host:<host>:<kind>    set   `<day> <artifact>`, the Host's Artifacts of
+//                               that kind
+//
+// And besides:
+//
 //   image:<sha256>        hash  `media_type`, `mmh3`, `sha1`, `md5` of an
 //                               inline favicon
 //   mmh3:<value>,         set   SHA-256s of the inline favicons having
@@ -24,10 +37,16 @@
 //                               that counted a failure on the Archive
 //
 // `<artifact>` is an onion address, a favicon URL, the SHA-256 of an inline
-// favicon, a tracking identifier, or a cryptocurrency address after its
-// currency (`cryptocurrency:bitcoin:<address>`). One Sighting is one Page in
-// an Artifact's set: a Page is one URL in one Shard, so Sightings are
-// deduplicated on `(page_url, shard)` as before, by the set itself.
+// favicon, a tracking identifier, a cryptocurrency address after its
+// currency (`cryptocurrency:bitcoin:<address>`), a server banner after its
+// header (`server-banner:server:nginx`), or a cookie name.
+//
+// One Page Sighting is one Page in an Artifact's set: a Page is one URL in
+// one Shard, so they are deduplicated on `(page_url, shard)` by the set
+// itself. One Host Sighting is one Host on one `<day>` (`YYYY-MM-DD`),
+// whichever pages and Shards it was seen in. The day comes first: a member
+// is split at its first space, whatever the Artifact holds, and sorted
+// members are in date order, first seen to last seen.
 //
 // An image's bytes are never written: `--save-images` puts them on disk.
 //
@@ -64,7 +83,7 @@ use redis::{
 };
 use url::{Host, Url};
 
-use crate::artifact::{ArtifactKind, Findings, Shard, Sighting};
+use crate::artifact::{ArtifactKind, Findings, HostSighting, Shard, Sighting};
 use crate::inline_favicon::{InlineFavicon, sha256_hex};
 
 /// What a store operation returns: `Box<dyn Error + Send + Sync>` holds a
@@ -423,8 +442,14 @@ const BATCH_SIZE: usize = 10_000;
 /// Sightings, and for an inline favicon its description.
 struct FoundArtifact<'a> {
     artifact: &'a str,
-    sightings: &'a [Sighting],
+    seen: Seen<'a>,
     image: Option<&'a InlineFavicon>,
+}
+
+/// An Artifact's Sightings, in the shape its kind has.
+enum Seen<'a> {
+    OnPages(&'a [Sighting]),
+    OnHosts(&'a BTreeSet<HostSighting>),
 }
 
 /// Every Artifact in `findings`.
@@ -434,7 +459,7 @@ fn found_artifacts(findings: &Findings) -> Vec<FoundArtifact<'_>> {
             .iter()
             .map(|(artifact, sightings)| FoundArtifact {
                 artifact,
-                sightings,
+                seen: Seen::OnPages(sightings),
                 image: None,
             })
             .collect(),
@@ -442,8 +467,16 @@ fn found_artifacts(findings: &Findings) -> Vec<FoundArtifact<'_>> {
             .iter()
             .map(|(artifact, favicon)| FoundArtifact {
                 artifact,
-                sightings: &favicon.sightings,
+                seen: Seen::OnPages(&favicon.sightings),
                 image: Some(favicon),
+            })
+            .collect(),
+        Findings::HostSightings(map) => map
+            .iter()
+            .map(|(artifact, sightings)| FoundArtifact {
+                artifact,
+                seen: Seen::OnHosts(sightings),
+                image: None,
             })
             .collect(),
     }
@@ -469,8 +502,8 @@ fn push_fields<const N: usize>(
 /// batch's Shard, whose fields need no second write.
 ///
 /// The Artifact joins `artifacts:<kind>` last, after the sets it leads to:
-/// someone reading the store while the crawl runs finds the Pages of every
-/// Artifact listed there.
+/// someone reading the store while the crawl runs finds the Pages, or the
+/// Hosts, of every Artifact listed there.
 fn push_writes(
     kind: ArtifactKind,
     found: &FoundArtifact<'_>,
@@ -478,24 +511,41 @@ fn push_writes(
     batch: &mut Vec<Write>,
 ) {
     let artifact = found.artifact;
-    for sighting in found.sightings {
-        let id = page_id(&sighting.shard, &sighting.page_url);
-        if pages_written.insert(id.clone()) {
-            let fields = [
-                ("page_url", sighting.page_url.clone()),
-                ("date", sighting.date.clone()),
-                ("shard", sighting.shard.to_string()),
-            ];
-            push_fields(batch, &format!("page:{id}"), fields);
+    match found.seen {
+        Seen::OnPages(sightings) => {
+            for sighting in sightings {
+                let id = page_id(&sighting.shard, &sighting.page_url);
+                if pages_written.insert(id.clone()) {
+                    let fields = [
+                        ("page_url", sighting.page_url.clone()),
+                        ("date", sighting.date.clone()),
+                        ("shard", sighting.shard.to_string()),
+                    ];
+                    push_fields(batch, &format!("page:{id}"), fields);
+                }
+                batch.push(Write::SetAdd {
+                    key: format!("{kind}:{artifact}"),
+                    member: id.clone(),
+                });
+                batch.push(Write::SetAdd {
+                    key: format!("page:{id}:{kind}"),
+                    member: artifact.to_string(),
+                });
+            }
         }
-        batch.push(Write::SetAdd {
-            key: format!("{kind}:{artifact}"),
-            member: id.clone(),
-        });
-        batch.push(Write::SetAdd {
-            key: format!("page:{id}:{kind}"),
-            member: artifact.to_string(),
-        });
+        Seen::OnHosts(sightings) => {
+            // A pattern in the `for` takes each Host Sighting apart.
+            for HostSighting { day, host } in sightings {
+                batch.push(Write::SetAdd {
+                    key: format!("{kind}:{artifact}"),
+                    member: format!("{day} {host}"),
+                });
+                batch.push(Write::SetAdd {
+                    key: format!("host:{host}:{kind}"),
+                    member: format!("{day} {artifact}"),
+                });
+            }
+        }
     }
 
     if let Some(image) = found.image {

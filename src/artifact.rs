@@ -2,22 +2,31 @@
 //
 // An Artifact is one value found in a crawled page (one `.onion` address,
 // one favicon URL, one inline favicon image, one tracking identifier, one
-// cryptocurrency address). A Sighting records where and
-// when it was seen: the page, the crawl date, and the Shard the page was
-// read from. Every Artifact kind keeps its results as a map from each
-// Artifact to its Sightings (`Sightings`); `inline-favicon` also describes
-// each image (`InlineFavicons`). `Findings` holds either.
+// cryptocurrency address, one server banner, one cookie name). A Sighting
+// records where and when it was seen, in one of two shapes:
 //
-// The helpers at the bottom are the only place that decides when two
-// Sightings are "the same" within one Shard: extraction and the merge of a
-// Shard's Archives in `main` go through them. Across Shards the store's sets
-// do the same (`store`).
+//   - a Page Sighting (`Sighting`), for what a page's content holds: the
+//     page, the crawl date, and the Shard the page was read from;
+//   - a Host Sighting (`HostSighting`), for what describes the server: the
+//     Host that answered, and the day.
+//
+// Each Artifact kind has one of the two, never both, and keeps its results as
+// a map from each Artifact to its Sightings (`Sightings`, `HostSightings`);
+// `inline-favicon`, seen on pages, also describes each image
+// (`InlineFavicons`). `Findings` holds any of the three.
+//
+// This file alone decides when two Sightings are "the same" within one
+// Shard: the helpers at the bottom for Page Sightings, `HostSighting`'s own
+// comparison for the others. Extraction and the merge of a Shard's Archives
+// in `main` go through them. Across Shards the store's sets do the same
+// (`store`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
 use clap::ValueEnum;
+use url::Url;
 
 use crate::format::Format;
 use crate::inline_favicon::InlineFavicons;
@@ -57,6 +66,10 @@ pub enum ArtifactKind {
     TrackingId,
     /// Cryptocurrency addresses whose checksum is right, as `<currency>:<address>`
     Cryptocurrency,
+    /// Software a server names in its Server and X-Powered-By headers, as `<header>:<value>`
+    ServerBanner,
+    /// Names of the cookies a server sets
+    CookieName,
 }
 
 impl ArtifactKind {
@@ -108,6 +121,10 @@ impl ArtifactKind {
             // the visible text, and only WARC those in scripts, attribute
             // values and comments.
             ArtifactKind::Cryptocurrency => &[&[Format::Warc], &[Format::Wat, Format::Wet]],
+            // Both keep the response's headers; WET keeps none.
+            ArtifactKind::ServerBanner | ArtifactKind::CookieName => {
+                &[&[Format::Warc], &[Format::Wat]]
+            }
         }
     }
 }
@@ -181,8 +198,8 @@ impl fmt::Display for Shard {
 // Sightings
 // ---------------------------------------------------------------------------
 
-/// One occurrence of an Artifact: the page it was seen on, when that page
-/// was crawled, and the Shard it came from.
+/// A Page Sighting, one occurrence of an Artifact in a page: the page it was
+/// seen on, when that page was crawled, and the Shard it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sighting {
     /// URL of the crawled page (`WARC-Target-URI`).
@@ -204,27 +221,83 @@ impl Sighting {
     }
 }
 
-/// The results of every kind but `inline-favicon`: each Artifact mapped to
-/// the pages it was seen on.
+/// The results of a kind found in pages, `inline-favicon` apart: each
+/// Artifact mapped to the pages it was seen on.
 pub type Sightings = HashMap<String, Vec<Sighting>>;
+
+/// A Host Sighting: an Artifact describing the server was seen in what a
+/// Host answered on a day.
+///
+/// Neither the page nor the Shard is kept: a server gives the same values on
+/// page after page, and a Crawl reads some fifty pages of each Host, spread
+/// over its Shards. Keeping either would record the same fact as many times.
+///
+/// The derived `Ord` compares the fields in the order they are declared: by
+/// day first.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HostSighting {
+    /// The day of the response's `WARC-Date`, `YYYY-MM-DD` (UTC).
+    pub day: String,
+    /// The hostname in the page's URL, lower case, without scheme or port.
+    pub host: String,
+}
+
+impl HostSighting {
+    /// The Host `record`'s page is on, the day it was crawled. `None` when
+    /// its URL has no host, or its date doesn't start with a day.
+    pub fn of(record: &PageRecord<'_>) -> Option<Self> {
+        // `Url` writes a host as the standard has browsers compare it: lower
+        // case, `bücher` as `xn--bcher-kva`, an IPv6 address in brackets.
+        let url = Url::parse(record.page_url()).ok()?;
+        Some(Self {
+            day: day_of(record.date())?.to_string(),
+            host: url.host_str()?.to_string(),
+        })
+    }
+}
+
+/// The results of a kind describing the server: each Artifact mapped to the
+/// Hosts and days it was seen on.
+///
+/// ## A set, where `Sightings` has a list
+///
+/// One Shard can hold ten thousand Hosts answering with the same banner. A
+/// list would be searched from its start before each addition; a `BTreeSet`
+/// finds its place in a few comparisons, and holds each value once.
+pub type HostSightings = HashMap<String, BTreeSet<HostSighting>>;
+
+/// The `YYYY-MM-DD` that `date` starts with, if it does.
+fn day_of(date: &str) -> Option<&str> {
+    // `get` is `None` past the end, or inside a character of several bytes,
+    // where `&date[..10]` would panic.
+    let day = date.get(..10)?;
+    let is_day = day.bytes().enumerate().all(|(i, byte)| match i {
+        4 | 7 => byte == b'-',
+        _ => byte.is_ascii_digit(),
+    });
+    is_day.then_some(day)
+}
 
 /// What one Artifact kind found in one Shard.
 ///
-/// ## An enum to hold either map
+/// ## An enum to hold any of the maps
 ///
 /// The pipeline keeps every kind's Findings for a Shard side by side (a
 /// `BTreeMap<ArtifactKind, Findings>` in `main`), so they need one type,
 /// though not every kind describes its Artifacts the same way. Each variant
 /// carries one of the maps; `merge`, `len` and writing to the store work on
-/// either, and only `empty` needs to know which kind has which.
+/// each, and only `empty` needs to know which kind has which.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Findings {
-    /// Every kind but `inline-favicon`: each Artifact (an address, a URL, an
-    /// identifier) mapped to its Sightings.
+    /// A kind found in pages: each Artifact (an address, a URL, an
+    /// identifier) mapped to its Page Sightings.
     Sightings(Sightings),
     /// `inline-favicon`: each image, keyed by its SHA-256, with its
-    /// Sightings.
+    /// Page Sightings.
     InlineFavicons(InlineFavicons),
+    /// A kind describing the server: each Artifact (a banner, a cookie name)
+    /// mapped to its Host Sightings.
+    HostSightings(HostSightings),
 }
 
 impl Findings {
@@ -236,6 +309,9 @@ impl Findings {
             | ArtifactKind::TrackingId
             | ArtifactKind::Cryptocurrency => Findings::Sightings(Sightings::new()),
             ArtifactKind::InlineFavicon => Findings::InlineFavicons(InlineFavicons::new()),
+            ArtifactKind::ServerBanner | ArtifactKind::CookieName => {
+                Findings::HostSightings(HostSightings::new())
+            }
         }
     }
 
@@ -244,6 +320,7 @@ impl Findings {
         match self {
             Findings::Sightings(map) => map.len(),
             Findings::InlineFavicons(map) => map.len(),
+            Findings::HostSightings(map) => map.len(),
         }
     }
 
@@ -252,26 +329,30 @@ impl Findings {
     }
 
     /// Merge `from`, found for the same kind, into these Findings
-    /// (`merge_sightings`).
+    /// (`merge_sightings`, `merge_host_sightings`).
     ///
     /// # Panics
     ///
-    /// If `from` has the other shape. Findings are only merged with the
+    /// If `from` has another shape. Findings are only merged with the
     /// same kind's, so that would be a bug, not bad input.
     pub fn merge(&mut self, from: Findings) {
-        // Matching on the pair checks both shapes at once.
+        // Matching on the pair checks both sides' shapes at once.
         match (self, from) {
             (Findings::Sightings(into), Findings::Sightings(from)) => merge_sightings(into, from),
             (Findings::InlineFavicons(into), Findings::InlineFavicons(from)) => {
                 merge_sightings(into, from)
+            }
+            (Findings::HostSightings(into), Findings::HostSightings(from)) => {
+                merge_host_sightings(into, from)
             }
             _ => panic!("cannot merge the Findings of two different kinds"),
         }
     }
 }
 
-/// What a kind's results hold for one Artifact: its Sightings, and for some
-/// kinds a description of the Artifact too (`InlineFavicon`).
+/// What the results of a kind found in pages hold for one Artifact: its Page
+/// Sightings, and for some kinds a description of the Artifact too
+/// (`InlineFavicon`).
 ///
 /// ## Implementing our trait for a `std` type
 ///
@@ -340,6 +421,35 @@ pub fn merge_sightings<E: ArtifactEntry>(into: &mut HashMap<String, E>, from: Ha
         for sighting in sightings {
             existing.add_sighting(sighting);
         }
+    }
+}
+
+/// Record that every Artifact in `found` describes the server that answered
+/// `record`; nothing if the page's URL names no Host.
+pub fn add_host_sightings(
+    sightings: &mut HostSightings,
+    found: Vec<String>,
+    record: &PageRecord<'_>,
+) {
+    if found.is_empty() {
+        return;
+    }
+    let Some(sighting) = HostSighting::of(record) else {
+        return;
+    };
+    for artifact in found {
+        sightings
+            .entry(artifact)
+            .or_default()
+            .insert(sighting.clone());
+    }
+}
+
+/// Merge the Host Sightings in `from` into `into`: the union of each
+/// Artifact's sets.
+fn merge_host_sightings(into: &mut HostSightings, from: HostSightings) {
+    for (artifact, sightings) in from {
+        into.entry(artifact).or_default().extend(sightings);
     }
 }
 

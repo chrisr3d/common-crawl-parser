@@ -50,7 +50,7 @@ fn found_in(test_name: &str, format: Format, archive: &[u8]) -> [Sightings; 2] {
                 .into_iter()
                 .map(|extractor| match extractor.into_findings() {
                     Findings::Sightings(sightings) => sightings,
-                    Findings::InlineFavicons(_) => unreachable!("both kinds find Sightings"),
+                    other => unreachable!("both kinds find Page Sightings, not {other:?}"),
                 })
                 .collect();
             (name, found)

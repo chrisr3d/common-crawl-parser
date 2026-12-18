@@ -184,6 +184,8 @@ fn expected_sightings() -> Vec<Findings> {
         Findings::empty(ArtifactKind::InlineFavicon),
         Findings::empty(ArtifactKind::TrackingId),
         Findings::empty(ArtifactKind::Cryptocurrency),
+        Findings::empty(ArtifactKind::ServerBanner),
+        Findings::empty(ArtifactKind::CookieName),
     ]
 }
 
@@ -577,6 +579,57 @@ fn tracking_ids_and_cryptocurrency_addresses_are_stored_by_kind() {
     assert_eq!(
         store.members("processed"),
         set(&["onion", "tracking-id", "cryptocurrency"].map(|kind| format!("{SHARD} {kind}")))
+    );
+}
+
+/// A kind describing the server, requested beside one found in pages: one
+/// pass finds both, two pages of a Host giving one Host Sighting, and each is
+/// stored in its own shape and marked done on its own.
+#[test]
+fn server_banners_are_stored_by_host_beside_onions() {
+    let test_name = "server_banners_are_stored_by_host_beside_onions";
+    let Some(store) = TestStore::take(test_name) else {
+        return;
+    };
+    let headers = [
+        ("Content-Type", "text/html"),
+        ("Server", "Example/1.0 (Unix)"),
+    ];
+    let page = format!("<p>Mirror: {TEXT_ONION}</p>");
+    let archive = WarcBuilder::new()
+        .response(PAGE, DATE, &http_response(&headers, &page))
+        .response(
+            "https://example.com/other",
+            "2025-01-01T00:00:02Z",
+            &http_response(&headers, "<p>No mirror</p>"),
+        )
+        .finish();
+    let dir = workspace(test_name, &[(WARC_NAME, archive)]);
+
+    let stderr = crawl(&store, &dir, &["-e", "onion,server-banner"]);
+
+    assert!(
+        stderr.contains(&format!(
+            "{SHARD}: extracting onion,server-banner from warc\n"
+        )),
+        "one Plan should serve both:\n{stderr}"
+    );
+    let set = |members: &[String]| members.iter().cloned().collect::<BTreeSet<String>>();
+    assert_eq!(
+        store.members(&format!("onion:{TEXT_ONION}")),
+        set(&[page_id(PAGE)])
+    );
+    assert_eq!(
+        store.members("server-banner:server:Example/1.0 (Unix)"),
+        set(&["2025-01-01 example.com".to_string()])
+    );
+    assert_eq!(
+        store.members("host:example.com:server-banner"),
+        set(&["2025-01-01 server:Example/1.0 (Unix)".to_string()])
+    );
+    assert_eq!(
+        store.members("processed"),
+        set(&["onion", "server-banner"].map(|kind| format!("{SHARD} {kind}")))
     );
 }
 

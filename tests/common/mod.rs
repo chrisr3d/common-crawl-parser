@@ -24,9 +24,9 @@ use std::time::Instant;
 
 use cc_extract::store::Store;
 use cc_extract::{
-    ArtifactKind, CryptocurrencyExtractor, Extractor, FaviconExtractor, Findings, Format,
-    InlineFavicon, OnionEngine, OnionExtractor, Shard, Sighting, TrackingIdExtractor, Transport,
-    parse_archive,
+    ArtifactKind, CookieNameExtractor, CryptocurrencyExtractor, Extractor, FaviconExtractor,
+    Findings, Format, HostSighting, InlineFavicon, OnionEngine, OnionExtractor,
+    ServerBannerExtractor, Shard, Sighting, TrackingIdExtractor, Transport, parse_archive,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -393,10 +393,12 @@ pub struct Snapshot {
     pub favicon_urls: BTreeMap<String, Vec<Sighting>>,
     pub tracking_ids: BTreeMap<String, Vec<Sighting>>,
     pub cryptocurrencies: BTreeMap<String, Vec<Sighting>>,
+    pub server_banners: BTreeMap<String, BTreeSet<HostSighting>>,
+    pub cookie_names: BTreeMap<String, BTreeSet<HostSighting>>,
 }
 
-/// Parse one Archive in `format` with the extractor of every kind that
-/// finds Sightings and collect what they found.
+/// Parse one Archive in `format` with the extractor of every kind but
+/// `inline-favicon` and collect what they found.
 pub fn parse(
     transport: Transport,
     format: Format,
@@ -419,6 +421,8 @@ pub fn parse_together(
         Box::new(FaviconExtractor::new()),
         Box::new(TrackingIdExtractor::new()),
         Box::new(CryptocurrencyExtractor::new()),
+        Box::new(ServerBannerExtractor::new()),
+        Box::new(CookieNameExtractor::new()),
     ];
     for (transport, format) in archives {
         parse_archive(transport, format, shard, &mut extractors)
@@ -428,22 +432,37 @@ pub fn parse_together(
     let mut snapshot = Snapshot::default();
     for extractor in extractors {
         let kind = extractor.kind();
-        // `let ... else`: every extractor above finds a `Sightings` map.
-        let Findings::Sightings(found) = extractor.into_findings() else {
-            unreachable!("{kind} finds Sightings");
-        };
-        // A new Artifact kind makes this `match` non-exhaustive, so the
-        // compiler asks where its results belong.
-        let into = match kind {
-            ArtifactKind::Onion => &mut snapshot.onions,
-            ArtifactKind::Favicon => &mut snapshot.favicon_urls,
-            ArtifactKind::TrackingId => &mut snapshot.tracking_ids,
-            ArtifactKind::Cryptocurrency => &mut snapshot.cryptocurrencies,
+        // Every kind is listed below: a new one makes each `match kind`
+        // non-exhaustive, so the compiler asks where its results belong.
+        match extractor.into_findings() {
+            Findings::Sightings(found) => {
+                let into = match kind {
+                    ArtifactKind::Onion => &mut snapshot.onions,
+                    ArtifactKind::Favicon => &mut snapshot.favicon_urls,
+                    ArtifactKind::TrackingId => &mut snapshot.tracking_ids,
+                    ArtifactKind::Cryptocurrency => &mut snapshot.cryptocurrencies,
+                    ArtifactKind::InlineFavicon
+                    | ArtifactKind::ServerBanner
+                    | ArtifactKind::CookieName => unreachable!("{kind} finds another shape"),
+                };
+                into.extend(found);
+            }
+            Findings::HostSightings(found) => {
+                let into = match kind {
+                    ArtifactKind::ServerBanner => &mut snapshot.server_banners,
+                    ArtifactKind::CookieName => &mut snapshot.cookie_names,
+                    ArtifactKind::Onion
+                    | ArtifactKind::Favicon
+                    | ArtifactKind::InlineFavicon
+                    | ArtifactKind::TrackingId
+                    | ArtifactKind::Cryptocurrency => unreachable!("{kind} finds another shape"),
+                };
+                into.extend(found);
+            }
             // Only WARC serves it, so it can't be compared across Formats;
             // `tests/crawl_cli.rs` pins it.
-            ArtifactKind::InlineFavicon => unreachable!("no {kind} extractor is built above"),
-        };
-        into.extend(found);
+            Findings::InlineFavicons(_) => unreachable!("no {kind} extractor is built above"),
+        }
     }
     snapshot
 }
@@ -490,11 +509,13 @@ fn timed(name: String, parse: impl FnOnce() -> Snapshot) -> (String, Snapshot) {
     let start = Instant::now();
     let snapshot = parse();
     eprintln!(
-        "{name:>13}: {} onion(s), {} favicon URL(s), {} tracking id(s), {} cryptocurrency address(es) in {:.1?}",
+        "{name:>13}: {} onion(s), {} favicon URL(s), {} tracking id(s), {} cryptocurrency address(es), {} server banner(s), {} cookie name(s) in {:.1?}",
         snapshot.onions.len(),
         snapshot.favicon_urls.len(),
         snapshot.tracking_ids.len(),
         snapshot.cryptocurrencies.len(),
+        snapshot.server_banners.len(),
+        snapshot.cookie_names.len(),
         start.elapsed()
     );
     (name, snapshot)
@@ -532,6 +553,20 @@ pub fn assert_all_agree(results: &[(String, Snapshot)]) {
             ] {
                 diff_map(field, expected, actual, &mut section);
             }
+            for (field, expected, actual) in [
+                (
+                    "server_banners",
+                    &reference.server_banners,
+                    &snapshot.server_banners,
+                ),
+                (
+                    "cookie_names",
+                    &reference.cookie_names,
+                    &snapshot.cookie_names,
+                ),
+            ] {
+                diff_map(field, expected, actual, &mut section);
+            }
             section
         })
         .collect();
@@ -542,10 +577,10 @@ pub fn assert_all_agree(results: &[(String, Snapshot)]) {
 const MAX_EXAMPLES: usize = 5;
 
 /// Append the keys whose sightings differ between `expected` and `actual`.
-fn diff_map(
+fn diff_map<S: Debug + PartialEq>(
     field: &str,
-    expected: &BTreeMap<String, Vec<Sighting>>,
-    actual: &BTreeMap<String, Vec<Sighting>>,
+    expected: &BTreeMap<String, S>,
+    actual: &BTreeMap<String, S>,
     out: &mut String,
 ) {
     let keys: BTreeSet<&String> = expected.keys().chain(actual.keys()).collect();
@@ -596,13 +631,22 @@ fn shorten(value: &impl Debug) -> String {
 /// the store's keys:
 ///
 /// - `artifacts:<kind>` lists the Artifacts;
+///
+/// for a kind with Page Sightings,
+///
 /// - `<kind>:<artifact>` lists the ids of the Pages each was seen on;
 /// - `page:<id>` holds a Page's `page_url`, `date` and `shard`;
 /// - `page:<id>:<kind>` lists the Page's Artifacts, checked to agree;
 /// - `image:<sha256>` describes an inline favicon: `media_type`, `mmh3`,
 ///   `sha1`, `md5`;
 /// - `mmh3:<value>`, `sha1:<hex>`, `md5:<hex>` list the SHA-256s of the
-///   images with that hash, checked to hold the inline favicon's.
+///   images with that hash, checked to hold the inline favicon's;
+///
+/// for a kind with Host Sightings,
+///
+/// - `<kind>:<artifact>` lists the days and Hosts, `<day> <host>`;
+/// - `host:<host>:<kind>` lists the Host's Artifacts, `<day> <artifact>`,
+///   checked to agree.
 ///
 /// The layout is written out here rather than taken from the library, so a
 /// change to it fails the tests: consumers of the store read these keys.
@@ -612,6 +656,11 @@ fn shorten(value: &impl Debug) -> String {
 pub async fn findings_in(store: &mut impl Store, kind: ArtifactKind) -> Findings {
     let mut findings = Findings::empty(kind);
     for artifact in store.members(&format!("artifacts:{kind}")).await.unwrap() {
+        if let Findings::HostSightings(map) = &mut findings {
+            let sightings = host_sightings_in(store, kind, &artifact).await;
+            map.insert(artifact, sightings);
+            continue;
+        }
         let mut sightings = Vec::new();
         for id in store.members(&format!("{kind}:{artifact}")).await.unwrap() {
             let on_page = store.members(&format!("page:{id}:{kind}")).await.unwrap();
@@ -650,13 +699,37 @@ pub async fn findings_in(store: &mut impl Store, kind: ArtifactKind) -> Findings
                 };
                 map.insert(artifact, favicon);
             }
+            Findings::HostSightings(_) => unreachable!("read above"),
         }
     }
     normalized(findings)
 }
 
+/// The Host Sightings of `artifact` in `store`, each checked to be in its
+/// Host's set too.
+async fn host_sightings_in(
+    store: &mut impl Store,
+    kind: ArtifactKind,
+    artifact: &str,
+) -> BTreeSet<HostSighting> {
+    let mut sightings = BTreeSet::new();
+    for member in store.members(&format!("{kind}:{artifact}")).await.unwrap() {
+        let (day, host) = member.split_once(' ').unwrap();
+        let on_host = store.members(&format!("host:{host}:{kind}")).await.unwrap();
+        assert!(
+            on_host.contains(&format!("{day} {artifact}")),
+            "host:{host}:{kind} doesn't list {artifact} on {day}"
+        );
+        sightings.insert(HostSighting {
+            day: day.to_string(),
+            host: host.to_string(),
+        });
+    }
+    sightings
+}
+
 /// `findings` in the form `findings_in` reads them back: each Artifact's
-/// Sightings sorted by Shard, then page URL (a set has no order), and
+/// Page Sightings sorted by Shard, then page URL (a set has no order), and
 /// inline favicons without their bytes.
 pub fn normalized(mut findings: Findings) -> Findings {
     let sort = |sightings: &mut Vec<Sighting>| {
@@ -670,6 +743,8 @@ pub fn normalized(mut findings: Findings) -> Findings {
                 favicon.bytes.clear();
             }
         }
+        // Sorted already: a `BTreeSet`.
+        Findings::HostSightings(_) => {}
     }
     findings
 }
