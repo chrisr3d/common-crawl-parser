@@ -1,7 +1,8 @@
 // Artifact kinds, Shards and Sightings — the vocabulary extractors speak
 //
 // An Artifact is one value found in a crawled page (one `.onion` address,
-// one favicon URL, one inline favicon image). A Sighting records where and
+// one favicon URL, one inline favicon image, one tracking identifier, one
+// cryptocurrency address). A Sighting records where and
 // when it was seen: the page, the crawl date, and the Shard the page was
 // read from. Every Artifact kind keeps its results as a map from each
 // Artifact to its Sightings (`Sightings`); `inline-favicon` also describes
@@ -52,6 +53,10 @@ pub enum ArtifactKind {
     Favicon,
     /// Favicon images that HTML pages embed as base64 `data:` URIs
     InlineFavicon,
+    /// Identifiers of analytics and advertising accounts (GTM-, G-, UA-, AW-, ca-pub-)
+    TrackingId,
+    /// Cryptocurrency addresses whose checksum is right, as `<currency>:<address>`
+    Cryptocurrency,
 }
 
 impl ArtifactKind {
@@ -95,6 +100,14 @@ impl ArtifactKind {
             // its first comma (`trimDataUrl` in ia-web-commons), and WET
             // keeps no markup.
             ArtifactKind::InlineFavicon => &[&[Format::Warc]],
+            // Identifiers sit in inline scripts, which only WARC keeps, and
+            // in the URLs of scripts and frames, which WAT lists. WET keeps
+            // neither: only the text of a page that talks about one.
+            ArtifactKind::TrackingId => &[&[Format::Warc], &[Format::Wat]],
+            // As for onions: WAT keeps the addresses in links, WET those in
+            // the visible text, and only WARC those in scripts, attribute
+            // values and comments.
+            ArtifactKind::Cryptocurrency => &[&[Format::Warc], &[Format::Wat, Format::Wet]],
         }
     }
 }
@@ -191,7 +204,7 @@ impl Sighting {
     }
 }
 
-/// The results of the `onion` and `favicon` kinds: each Artifact mapped to
+/// The results of every kind but `inline-favicon`: each Artifact mapped to
 /// the pages it was seen on.
 pub type Sightings = HashMap<String, Vec<Sighting>>;
 
@@ -206,8 +219,8 @@ pub type Sightings = HashMap<String, Vec<Sighting>>;
 /// either, and only `empty` needs to know which kind has which.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Findings {
-    /// `onion`, `favicon`: each Artifact (an address, a URL) mapped to its
-    /// Sightings.
+    /// Every kind but `inline-favicon`: each Artifact (an address, a URL, an
+    /// identifier) mapped to its Sightings.
     Sightings(Sightings),
     /// `inline-favicon`: each image, keyed by its SHA-256, with its
     /// Sightings.
@@ -218,7 +231,10 @@ impl Findings {
     /// Nothing found yet, in `kind`'s shape.
     pub fn empty(kind: ArtifactKind) -> Self {
         match kind {
-            ArtifactKind::Onion | ArtifactKind::Favicon => Findings::Sightings(Sightings::new()),
+            ArtifactKind::Onion
+            | ArtifactKind::Favicon
+            | ArtifactKind::TrackingId
+            | ArtifactKind::Cryptocurrency => Findings::Sightings(Sightings::new()),
             ArtifactKind::InlineFavicon => Findings::InlineFavicons(InlineFavicons::new()),
         }
     }

@@ -180,8 +180,10 @@ fn expected_sightings() -> Vec<Findings> {
             "https://example.com/icon.png".to_string(),
             on_page(),
         )])),
-        // No inline favicon on the page.
+        // None of the other kinds on the page.
         Findings::empty(ArtifactKind::InlineFavicon),
+        Findings::empty(ArtifactKind::TrackingId),
+        Findings::empty(ArtifactKind::Cryptocurrency),
     ]
 }
 
@@ -527,17 +529,54 @@ fn favicon_alone_reads_only_wat() {
         "the Plan should be WAT:\n{stderr}"
     );
     // `expected_sightings` lists the kinds in `ArtifactKind::all` order.
-    let [_, favicons, inline_favicons]: [Findings; 3] = expected_sightings().try_into().unwrap();
-    assert_eq!(
-        store.state(),
-        (
-            vec![
-                Findings::empty(ArtifactKind::Onion),
-                favicons,
-                inline_favicons
-            ],
-            vec![format!("{SHARD} favicon")]
+    let mut expected = expected_sightings();
+    expected[0] = Findings::empty(ArtifactKind::Onion);
+    assert_eq!(store.state(), (expected, vec![format!("{SHARD} favicon")]));
+}
+
+/// Two kinds added to a Shard already done for another: one pass finds both,
+/// each is stored under its own keys and marked done on its own.
+#[test]
+fn tracking_ids_and_cryptocurrency_addresses_are_stored_by_kind() {
+    let test_name = "tracking_ids_and_cryptocurrency_addresses_are_stored_by_kind";
+    let Some(store) = TestStore::take(test_name) else {
+        return;
+    };
+    let address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    let page = format!("<script>loadTags('GTM-AB12CD3')</script><p>Donate: {address}</p>");
+    let archive = WarcBuilder::new()
+        .response(
+            PAGE,
+            DATE,
+            &http_response(&[("Content-Type", "text/html")], &page),
         )
+        .finish();
+    let dir = workspace(test_name, &[(WARC_NAME, archive)]);
+    crawl(&store, &dir, &["-e", "onion"]);
+
+    let stderr = crawl(&store, &dir, &["-e", "onion,tracking-id,cryptocurrency"]);
+
+    assert!(
+        stderr.contains(&format!(
+            "{SHARD}: extracting tracking-id,cryptocurrency from warc\n"
+        )),
+        "only the new kinds are left to do:\n{stderr}"
+    );
+    let set = |members: &[String]| members.iter().cloned().collect::<BTreeSet<String>>();
+    assert_eq!(
+        store.members("artifacts:tracking-id"),
+        set(&["GTM-AB12CD3".to_string()])
+    );
+    assert_eq!(
+        store.members("artifacts:cryptocurrency"),
+        set(&[format!("bitcoin:{address}")])
+    );
+    let on_pages = store.members(&format!("cryptocurrency:bitcoin:{address}"));
+    assert_eq!(on_pages, store.members("tracking-id:GTM-AB12CD3"));
+    assert_eq!(on_pages.len(), 1, "one Page holds both");
+    assert_eq!(
+        store.members("processed"),
+        set(&["onion", "tracking-id", "cryptocurrency"].map(|kind| format!("{SHARD} {kind}")))
     );
 }
 
@@ -784,9 +823,12 @@ fn inline_favicon_plans_warc_and_onion_rides_along() {
         processed,
         [format!("{SHARD} inline-favicon"), format!("{SHARD} onion")]
     );
-    let [onions, favicons, inline_favicons]: [Findings; 3] = findings.try_into().unwrap();
+    // `others @ ..` binds the rest of the slice: the kinds not requested.
+    let [onions, favicons, inline_favicons, others @ ..] = &findings[..] else {
+        panic!("the store is read for every kind");
+    };
     assert_eq!(
-        onions,
+        *onions,
         Findings::Sightings(HashMap::from([(
             TEXT_ONION.to_string(),
             vec![Sighting {
@@ -797,13 +839,14 @@ fn inline_favicon_plans_warc_and_onion_rides_along() {
         )]))
     );
     assert!(favicons.is_empty());
+    assert!(others.iter().all(Findings::is_empty));
     let sighting = |page_url: &str, date: &str| Sighting {
         page_url: page_url.to_string(),
         date: date.to_string(),
         shard: Shard::from_archive_name(SHARD),
     };
     assert_eq!(
-        inline_favicons,
+        *inline_favicons,
         normalized(Findings::InlineFavicons(HashMap::from([(
             PNG_SHA256.to_string(),
             InlineFavicon {

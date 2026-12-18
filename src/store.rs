@@ -7,8 +7,8 @@
 //
 // ## Keys
 //
-// Kinds are named as on the command line (`onion`, `favicon`,
-// `inline-favicon`):
+// Kinds are named as on the command line (`onion`, `inline-favicon`,
+// `tracking-id`):
 //
 //   page:<id>             hash  `page_url`, `date`, `shard` of one Page
 //   <kind>:<artifact>     set   ids of the Pages the Artifact was seen on
@@ -23,10 +23,11 @@
 //   failures:<archive>    hash  the error message of each run (`<run>`)
 //                               that counted a failure on the Archive
 //
-// `<artifact>` is an onion address, a favicon URL, or the SHA-256 of an
-// inline favicon. One Sighting is one Page in an Artifact's set: a Page is
-// one URL in one Shard, so Sightings are deduplicated on `(page_url, shard)`
-// as before, by the set itself.
+// `<artifact>` is an onion address, a favicon URL, the SHA-256 of an inline
+// favicon, a tracking identifier, or a cryptocurrency address after its
+// currency (`cryptocurrency:bitcoin:<address>`). One Sighting is one Page in
+// an Artifact's set: a Page is one URL in one Shard, so Sightings are
+// deduplicated on `(page_url, shard)` as before, by the set itself.
 //
 // An image's bytes are never written: `--save-images` puts them on disk.
 //

@@ -128,7 +128,7 @@ Options:
   -o, --offset <OFFSET>              Skip the first N paths in the file (for SLURM array partitioning) [default: 0]
   -j, --jobs <JOBS>                  Number of Jobs, Shards downloaded and parsed at once (default: number of CPU cores)
   -d, --delete                       Delete each Shard's Archives once parsed
-  -e, --extract <EXTRACT>            Artifact kinds to extract, comma-separated [default: onion,favicon] [possible values: onion, favicon, inline-favicon]
+  -e, --extract <EXTRACT>            Artifact kinds to extract, comma-separated [default: onion,favicon] [possible values: onion, favicon, inline-favicon, tracking-id, cryptocurrency]
       --formats <FORMATS>            Formats to download for every Shard, comma-separated (default: for each kind, those finding the most: WARC) [possible values: warc, wat, wet]
   -t, --transport <TRANSPORT>        How downloaded Archives reach the parser [default: disk] [possible values: disk, memory, mmap]
       --max-memory <GB>              Most RAM this process's in-memory downloads may hold, in GB of 2^30 bytes (default: the available RAM)

@@ -246,7 +246,7 @@ impl Error for PlanError {}
 mod tests {
     use super::*;
     use crate::format::Dataset;
-    use ArtifactKind::{Favicon, InlineFavicon, Onion};
+    use ArtifactKind::{Cryptocurrency, Favicon, InlineFavicon, Onion, TrackingId};
     use Format::{Warc, Wat, Wet};
 
     // The real requirement tables.
@@ -296,7 +296,7 @@ mod tests {
             &[Onion][..],
             &[Favicon],
             &[Onion, Favicon],
-            &[Onion, Favicon, InlineFavicon],
+            ArtifactKind::all(),
         ] {
             let plan = Plan::new(Dataset::CcMain, kinds, None).unwrap();
             assert_eq!(plan.formats(), set(&[Warc]), "{kinds:?}");
@@ -306,8 +306,8 @@ mod tests {
 
     #[test]
     fn every_kind_reads_warc_on_cc_news() {
-        let kinds = [Onion, Favicon, InlineFavicon];
-        let plan = Plan::new(Dataset::CcNews, &kinds, None).unwrap();
+        let kinds = ArtifactKind::all();
+        let plan = Plan::new(Dataset::CcNews, kinds, None).unwrap();
         assert_eq!(plan.formats(), set(&[Warc]));
         assert_eq!(plan.kinds_reading(Warc), kinds);
     }
@@ -318,6 +318,19 @@ mod tests {
         assert_eq!(
             reads(&plan),
             [(Onion, set(&[Wat, Wet])), (Favicon, set(&[Wat]))]
+        );
+    }
+
+    #[test]
+    fn forced_wat_and_wet_serve_tracking_id_from_wat_and_cryptocurrency_from_both() {
+        let kinds = [TrackingId, Cryptocurrency];
+        let plan = Plan::new(Dataset::CcMain, &kinds, Some(set(&[Wat, Wet]))).unwrap();
+        assert_eq!(
+            reads(&plan),
+            [
+                (TrackingId, set(&[Wat])),
+                (Cryptocurrency, set(&[Wat, Wet]))
+            ]
         );
     }
 

@@ -238,6 +238,7 @@ fn expected_snapshot() -> Snapshot {
                 vec![seen_on(PAGE_C, DATE_C)],
             ),
         ]),
+        ..Snapshot::default()
     }
 }
 
@@ -376,6 +377,7 @@ fn escaped_json_strings_are_read() {
                 "https://example.net/icons/fav.png".to_string(),
                 on_c()
             )]),
+            ..Snapshot::default()
         }
     );
 }

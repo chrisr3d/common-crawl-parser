@@ -174,9 +174,9 @@ pub struct WatMetadata<'a> {
     /// `WARC-Date`. The WAT record's `WARC-Date` is when the WAT was
     /// generated, not when the page was crawled.
     pub date: Cow<'a, str>,
-    /// The whole JSON document, as bytes: onions are searched in it
-    /// directly, wherever they sit (HTTP headers, link URLs and texts,
-    /// `<meta>` contents).
+    /// The whole JSON document, as bytes: onions, tracking identifiers and
+    /// cryptocurrency addresses are searched in it directly, wherever they
+    /// sit (HTTP headers, link URLs and texts, `<meta>` contents).
     pub json: &'a [u8],
     /// `Envelope.Payload-Metadata.HTTP-Response-Metadata.HTML-Metadata.Head`;
     /// `None` when the response is not an HTML page.
@@ -195,6 +195,12 @@ pub struct WatMetadata<'a> {
 /// parse tasks on several threads share one `Finder`.
 static RESPONSE_TYPE: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new(br#""WARC-Type":"response""#));
+
+/// Finds the start of the Page's URL among a WAT record's copied WARC
+/// headers. Only a key can read so: inside a JSON string, each `"` would be
+/// written `\"`.
+static TARGET_URI: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(br#""WARC-Target-URI":""#));
 
 impl<'a> WatMetadata<'a> {
     /// Read one WAT record's JSON. `None` when it was made from another
@@ -225,6 +231,23 @@ impl<'a> WatMetadata<'a> {
             json,
             head,
         })
+    }
+
+    /// The JSON in two parts, before and after the Page's own URL, for the
+    /// kinds that search a Page's content only: the JSON repeats the WARC
+    /// headers, `WARC-Target-URI` among them.
+    pub fn json_around_page_url(&self) -> [&'a [u8]; 2] {
+        let Some(key) = TARGET_URI.find(self.json) else {
+            return [self.json, b""];
+        };
+        let (before, rest) = self.json.split_at(key + TARGET_URI.needle().len());
+        // The URL ends at the first `"` that is not escaped: a `\` and the
+        // character after it are passed over together.
+        let mut end = 0;
+        while end < rest.len() && rest[end] != b'"' {
+            end += if rest[end] == b'\\' { 2 } else { 1 };
+        }
+        [before, rest.get(end..).unwrap_or_default()]
     }
 }
 

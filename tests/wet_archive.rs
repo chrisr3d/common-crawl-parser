@@ -79,6 +79,7 @@ fn expected_snapshot() -> Snapshot {
         // WET has no markup, only text: the `<link>` on page B is words on
         // the page, not a declared favicon.
         favicon_urls: BTreeMap::new(),
+        ..Snapshot::default()
     }
 }
 

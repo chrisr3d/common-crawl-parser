@@ -32,6 +32,7 @@
 pub mod artifact;
 pub mod bandwidth;
 pub mod charset;
+pub mod cryptocurrency_search;
 pub mod extractor;
 pub mod favicon_search;
 pub mod format;
@@ -41,6 +42,7 @@ pub mod page_record;
 pub mod plan;
 pub mod ramp;
 pub mod store;
+pub mod tracking_search;
 pub mod warc_parser;
 
 // Re-exports: the types callers need most, importable from the crate root
@@ -48,7 +50,8 @@ pub mod warc_parser;
 pub use artifact::{ArtifactKind, Findings, Shard, Sighting, Sightings, merge_sightings};
 use bandwidth::BandwidthCap;
 pub use extractor::{
-    Extractor, FaviconExtractor, InlineFaviconExtractor, OnionEngine, OnionExtractor,
+    CryptocurrencyExtractor, Extractor, FaviconExtractor, InlineFaviconExtractor, OnionEngine,
+    OnionExtractor, TrackingIdExtractor,
 };
 pub use format::{ArchivePath, Dataset, Format, FormatSet};
 pub use inline_favicon::{InlineFavicon, InlineFavicons};

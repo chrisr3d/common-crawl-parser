@@ -101,6 +101,15 @@ fn two_shards() -> [ShardFindings; 2] {
                     ArtifactKind::InlineFavicon,
                     inline_favicon("image/png", vec![on(a, 0)]),
                 ),
+                (
+                    ArtifactKind::TrackingId,
+                    sightings(&[("GTM-AB12CD3", vec![on(a, 0), on(b, 0)])]),
+                ),
+                (
+                    ArtifactKind::Cryptocurrency,
+                    // An Artifact holding a `:`, as the store's keys do.
+                    sightings(&[("bitcoin:1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", vec![on(a, 0)])]),
+                ),
             ],
         ),
         (
@@ -128,6 +137,12 @@ fn two_shards() -> [ShardFindings; 2] {
                     // first one written is kept.
                     inline_favicon("image/x-icon", vec![on(b, 1)]),
                 ),
+                (
+                    ArtifactKind::TrackingId,
+                    sightings(&[("GTM-AB12CD3", vec![on(b, 1)])]),
+                ),
+                // Nothing found: the pair is still marked done.
+                (ArtifactKind::Cryptocurrency, sightings(&[])),
             ],
         ),
     ]

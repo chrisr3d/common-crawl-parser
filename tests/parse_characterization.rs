@@ -56,6 +56,24 @@ const URL_V3: &str = "protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.o
 /// v3, in page E's URL and in its body.
 const URL_AND_BODY_V3: &str = "nytimesn7cgmftshazwhfgzm37qxb44r64ytbb2dj3x62d2lljsciiyd.onion";
 
+// Tracking identifiers (made up) and cryptocurrency addresses (published
+// examples), placed the same way.
+
+/// In a script of page A and of page B.
+const SCRIPT_TRACKING_ID: &str = "GTM-AB12CD3";
+/// Only in page A's `Link` HTTP header.
+const HEADER_TRACKING_ID: &str = "G-AB12CD34EF";
+/// Only inside a `request` record.
+const NON_RESPONSE_TRACKING_ID: &str = "UA-1234567-1";
+/// The genesis block's bitcoin address, in page A's body.
+const BITCOIN: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+/// `BITCOIN` with its last character changed, in page B's body.
+const WRONG_CHECKSUM: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb";
+/// In upper case in page C, a `text/plain` response (BIP-173).
+const UPPERCASE_BECH32: &str = "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4";
+/// In page C too (EIP-55).
+const ETHEREUM: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+
 /// Page A: HTML with three favicon tags and most of the onions.
 const PAGE_A: &str = "https://example.com/blog/post.html";
 const DATE_A: &str = "2025-01-01T00:00:01Z";
@@ -84,22 +102,27 @@ fn fixture_archive() -> Vec<u8> {
 <link rel="icon" href="relative.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="msapplication-TileImage" content="https://cdn.example.com/tile.png">
+<script>loadTags('{SCRIPT_TRACKING_ID}');</script>
 </head><body>
 <p>Search privately at {BODY_V3}.</p>
 <p>Old mirror: http://{BODY_V2}/ (also written {BODY_V2}).</p>
 <p>News: {UPPERCASE_V3}</p>
+<p>Donate: <a href="bitcoin:{BITCOIN}">{BITCOIN}</a></p>
 </body></html>"#
     );
     // The `data:` URI holds the 8-byte PNG signature, base64-encoded.
     let page_b = format!(
         r#"<html><head>
 <link rel="shortcut icon" href="data:image/png;base64,iVBORw0KGgo=">
+<script>loadTags("{SCRIPT_TRACKING_ID}");</script>
 </head><body>Mirror list: {BODY_V2}
+<p>Mistyped: {WRONG_CHECKSUM}</p>
 <p>Notre café{NON_ASCII_NEIGHBOUR_V2}</p></body></html>"#
     );
     let page_c = format!(
         r#"Paste this into your page: <link rel="icon" href="/not-a-favicon.png">
 Contact: {PLAIN_TEXT_V3}
+Donate: {UPPERCASE_BECH32} or {ETHEREUM}
 "#
     );
 
@@ -112,7 +135,7 @@ Contact: {PLAIN_TEXT_V3}
             PAGE_A,
             DATE_A,
             &format!(
-                "GET /blog/post.html HTTP/1.1\r\nHost: example.com\r\nReferer: http://{NON_RESPONSE_V2}/\r\n\r\n"
+                "GET /blog/post.html HTTP/1.1\r\nHost: example.com\r\nReferer: http://{NON_RESPONSE_V2}/?id={NON_RESPONSE_TRACKING_ID}\r\n\r\n"
             ),
         )
         .response(
@@ -124,6 +147,10 @@ Contact: {PLAIN_TEXT_V3}
                     (
                         "Onion-Location",
                         &format!("http://{HEADER_V3}/blog/post.html"),
+                    ),
+                    (
+                        "Link",
+                        &format!("<https://tracker.example/js?id={HEADER_TRACKING_ID}>; rel=preload"),
                     ),
                 ],
                 &page_a,
@@ -192,8 +219,8 @@ fn expected_snapshot() -> Snapshot {
     };
 
     Snapshot {
-        // Not extracted: NON_RESPONSE_V2, as only `response` records are
-        // searched.
+        // Not extracted: NON_RESPONSE_V2 (nor NON_RESPONSE_TRACKING_ID
+        // below), as only `response` records are searched.
         onions: string_keys(vec![
             // The whole HTTP response is searched, headers included.
             (HEADER_V3, on_a()),
@@ -220,6 +247,22 @@ fn expected_snapshot() -> Snapshot {
             ("https://example.com/blog/relative.png", on_a()),
             ("https://example.com/apple-touch-icon.png", on_a()),
             ("https://cdn.example.com/tile.png", on_a()),
+        ]),
+        tracking_ids: string_keys(vec![
+            (SCRIPT_TRACKING_ID, [on_a(), on_b()].concat()),
+            (HEADER_TRACKING_ID, on_a()),
+        ]),
+        // Not extracted: WRONG_CHECKSUM.
+        cryptocurrencies: string_keys(vec![
+            // Twice on page A, one Sighting.
+            (&format!("bitcoin:{BITCOIN}"), on_a()),
+            // Any content type is searched. Bech32 is recorded lowercase,
+            // ethereum as written: its case is its checksum.
+            (
+                &format!("bitcoin:{}", UPPERCASE_BECH32.to_lowercase()),
+                on_c(),
+            ),
+            (&format!("ethereum:{ETHEREUM}"), on_c()),
         ]),
     }
 }

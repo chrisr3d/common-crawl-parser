@@ -70,7 +70,11 @@ fn found_in(test_name: &str, archive: &[u8]) -> Found {
                         let into = match kind {
                             ArtifactKind::Onion => &mut found.onions,
                             ArtifactKind::Favicon => &mut found.favicons,
-                            ArtifactKind::InlineFavicon => unreachable!("{kind} finds images"),
+                            ArtifactKind::InlineFavicon
+                            | ArtifactKind::TrackingId
+                            | ArtifactKind::Cryptocurrency => {
+                                unreachable!("no {kind} extractor finding Sightings is built above")
+                            }
                         };
                         *into = sightings
                             .into_iter()

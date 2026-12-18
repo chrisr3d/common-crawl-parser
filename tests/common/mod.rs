@@ -24,8 +24,9 @@ use std::time::Instant;
 
 use cc_extract::store::Store;
 use cc_extract::{
-    ArtifactKind, Extractor, FaviconExtractor, Findings, Format, InlineFavicon, OnionEngine,
-    OnionExtractor, Shard, Sighting, Transport, parse_archive,
+    ArtifactKind, CryptocurrencyExtractor, Extractor, FaviconExtractor, Findings, Format,
+    InlineFavicon, OnionEngine, OnionExtractor, Shard, Sighting, TrackingIdExtractor, Transport,
+    parse_archive,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -383,15 +384,19 @@ pub fn file_names(dir: &Path) -> Vec<String> {
 /// `==` and printed.
 ///
 /// `BTreeMap` instead of `HashMap`: same equality, but `Debug` prints keys in
-/// sorted order, so two failing runs print the same diff.
-#[derive(Debug, PartialEq, Eq)]
+/// sorted order, so two failing runs print the same diff. `Default` is a
+/// Snapshot of nothing found: a test names the maps it fills and takes the
+/// others from it (`..Snapshot::default()`).
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub onions: BTreeMap<String, Vec<Sighting>>,
     pub favicon_urls: BTreeMap<String, Vec<Sighting>>,
+    pub tracking_ids: BTreeMap<String, Vec<Sighting>>,
+    pub cryptocurrencies: BTreeMap<String, Vec<Sighting>>,
 }
 
-/// Parse one Archive in `format` with both extractors and collect what
-/// they found.
+/// Parse one Archive in `format` with the extractor of every kind that
+/// finds Sightings and collect what they found.
 pub fn parse(
     transport: Transport,
     format: Format,
@@ -401,7 +406,7 @@ pub fn parse(
     parse_together(vec![(transport, format)], shard, onion_engine)
 }
 
-/// Parse several Archives of one Shard with the same two extractors and
+/// Parse several Archives of one Shard with the same extractors and
 /// collect what they found: the union of their Sightings, one per page, as
 /// a Plan reading all of them gives.
 pub fn parse_together(
@@ -412,19 +417,18 @@ pub fn parse_together(
     let mut extractors: Vec<Box<dyn Extractor>> = vec![
         Box::new(OnionExtractor::new(onion_engine)),
         Box::new(FaviconExtractor::new()),
+        Box::new(TrackingIdExtractor::new()),
+        Box::new(CryptocurrencyExtractor::new()),
     ];
     for (transport, format) in archives {
         parse_archive(transport, format, shard, &mut extractors)
             .unwrap_or_else(|e| panic!("parse failed: {e}"));
     }
 
-    let mut snapshot = Snapshot {
-        onions: BTreeMap::new(),
-        favicon_urls: BTreeMap::new(),
-    };
+    let mut snapshot = Snapshot::default();
     for extractor in extractors {
         let kind = extractor.kind();
-        // `let ... else`: both extractors above find a `Sightings` map.
+        // `let ... else`: every extractor above finds a `Sightings` map.
         let Findings::Sightings(found) = extractor.into_findings() else {
             unreachable!("{kind} finds Sightings");
         };
@@ -433,6 +437,8 @@ pub fn parse_together(
         let into = match kind {
             ArtifactKind::Onion => &mut snapshot.onions,
             ArtifactKind::Favicon => &mut snapshot.favicon_urls,
+            ArtifactKind::TrackingId => &mut snapshot.tracking_ids,
+            ArtifactKind::Cryptocurrency => &mut snapshot.cryptocurrencies,
             // Only WARC serves it, so it can't be compared across Formats;
             // `tests/crawl_cli.rs` pins it.
             ArtifactKind::InlineFavicon => unreachable!("no {kind} extractor is built above"),
@@ -484,9 +490,11 @@ fn timed(name: String, parse: impl FnOnce() -> Snapshot) -> (String, Snapshot) {
     let start = Instant::now();
     let snapshot = parse();
     eprintln!(
-        "{name:>13}: {} onion(s), {} favicon URL(s) in {:.1?}",
+        "{name:>13}: {} onion(s), {} favicon URL(s), {} tracking id(s), {} cryptocurrency address(es) in {:.1?}",
         snapshot.onions.len(),
         snapshot.favicon_urls.len(),
+        snapshot.tracking_ids.len(),
+        snapshot.cryptocurrencies.len(),
         start.elapsed()
     );
     (name, snapshot)
@@ -504,13 +512,26 @@ pub fn assert_all_agree(results: &[(String, Snapshot)]) {
         .filter(|(_, snapshot)| snapshot != reference)
         .map(|(name, snapshot)| {
             let mut section = format!("`{name}` differs from `{reference_name}`:\n");
-            diff_map("onions", &reference.onions, &snapshot.onions, &mut section);
-            diff_map(
-                "favicon_urls",
-                &reference.favicon_urls,
-                &snapshot.favicon_urls,
-                &mut section,
-            );
+            for (field, expected, actual) in [
+                ("onions", &reference.onions, &snapshot.onions),
+                (
+                    "favicon_urls",
+                    &reference.favicon_urls,
+                    &snapshot.favicon_urls,
+                ),
+                (
+                    "tracking_ids",
+                    &reference.tracking_ids,
+                    &snapshot.tracking_ids,
+                ),
+                (
+                    "cryptocurrencies",
+                    &reference.cryptocurrencies,
+                    &snapshot.cryptocurrencies,
+                ),
+            ] {
+                diff_map(field, expected, actual, &mut section);
+            }
             section
         })
         .collect();

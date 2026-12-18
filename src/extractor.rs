@@ -11,9 +11,11 @@ use regex::bytes::Regex;
 use crate::artifact::{
     ArtifactEntry, ArtifactKind, Findings, Shard, Sighting, Sightings, add_sightings,
 };
+use crate::cryptocurrency_search::search_addresses;
 use crate::inline_favicon::{InlineFavicon, InlineFavicons, sha256_hex};
 use crate::onion_search::SuffixFinder;
 use crate::page_record::PageRecord;
+use crate::tracking_search::TrackingSearch;
 use crate::{favicon_search, onion_search};
 
 /// Finds the Artifacts of one kind in the pages of one Shard.
@@ -274,5 +276,115 @@ impl Extractor for InlineFaviconExtractor {
 
     fn into_findings(self: Box<Self>) -> Findings {
         Findings::InlineFavicons(self.favicons)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tracking identifiers and cryptocurrency addresses
+// ---------------------------------------------------------------------------
+
+/// What `search` finds in a Page's content: all that a record holds of the
+/// Page but its URL.
+///
+/// Unlike an onion address in a URL, which names the service the page was
+/// read from, a value in a URL says nothing of the page:
+/// `https://tracker.example/js?id=G-…` is a script served to the account's
+/// sites, by a server that isn't one of them.
+///
+/// ## A function as a parameter
+///
+/// `impl Fn(&[u8]) -> Vec<String>` accepts any function or closure of that
+/// shape. The compiler writes one copy of `search_content` for each one it
+/// is called with, so the call can be inlined: the two kinds share this code
+/// at no cost.
+fn search_content(record: &PageRecord<'_>, search: impl Fn(&[u8]) -> Vec<String>) -> Vec<String> {
+    match record {
+        // The whole response, HTTP headers included, and its text if it is
+        // in UTF-16, as for onions.
+        PageRecord::Warc(response) => {
+            let mut found = search(response.http_response);
+            if let Some(text) = response.utf16_text() {
+                found.extend(search(text.as_bytes()));
+            }
+            found
+        }
+        // The raw JSON. One value right after an escape such as `\n` is
+        // missed, the escape's letter reading as part of it.
+        PageRecord::Wat(metadata) => metadata
+            .json_around_page_url()
+            .into_iter()
+            .flat_map(search)
+            .collect(),
+        PageRecord::Wet(conversion) => search(conversion.text),
+    }
+}
+
+/// Finds the identifiers of analytics and advertising accounts in a page's
+/// content (`tracking_search`).
+#[derive(Default)]
+pub struct TrackingIdExtractor {
+    search: TrackingSearch,
+    sightings: Sightings,
+}
+
+impl TrackingIdExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Extractor for TrackingIdExtractor {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::TrackingId
+    }
+
+    fn extract(&mut self, record: &PageRecord<'_>, shard: &Shard) {
+        // A page's text shows identifiers only as examples: its own are in
+        // its markup and scripts, which WET drops.
+        if matches!(record, PageRecord::Wet(_)) {
+            return;
+        }
+        let found = search_content(record, |haystack| self.search.find_in(haystack));
+        add_sightings(&mut self.sightings, found, record, shard);
+    }
+
+    fn artifact_count(&self) -> usize {
+        self.sightings.len()
+    }
+
+    fn into_findings(self: Box<Self>) -> Findings {
+        Findings::Sightings(self.sightings)
+    }
+}
+
+/// Finds cryptocurrency addresses whose checksum is right in a page's
+/// content (`cryptocurrency_search`).
+#[derive(Default)]
+pub struct CryptocurrencyExtractor {
+    sightings: Sightings,
+}
+
+impl CryptocurrencyExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Extractor for CryptocurrencyExtractor {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::Cryptocurrency
+    }
+
+    fn extract(&mut self, record: &PageRecord<'_>, shard: &Shard) {
+        let found = search_content(record, search_addresses);
+        add_sightings(&mut self.sightings, found, record, shard);
+    }
+
+    fn artifact_count(&self) -> usize {
+        self.sightings.len()
+    }
+
+    fn into_findings(self: Box<Self>) -> Findings {
+        Findings::Sightings(self.sightings)
     }
 }

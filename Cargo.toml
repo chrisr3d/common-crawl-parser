@@ -16,10 +16,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", 
 memchr = "2"       # SIMD-accelerated byte/substring search (ripgrep's core technique)
 memmap2 = "0.9"    # memory-mapped file I/O for zero-copy parsing
 flate2 = { version = "1", features = ["zlib-ng"], default-features = false }  # SIMD-optimized gzip via zlib-ng
-sha2 = "0.11"      # SHA-256, the key inline favicons are saved under
+sha2 = "0.11"      # SHA-256, the key inline favicons are saved under, and the checksum of Base58Check addresses
 sha1 = "0.11"      # SHA-1 of inline favicons, one of the ways to look one up
 md-5 = "0.11"      # MD5 of inline favicons, one of the ways to look one up
-sha3 = "0.12"      # SHA3-256, the checksum inside v3 onion addresses
+sha3 = "0.12"      # SHA3-256, the checksum inside v3 onion addresses; Keccak-256, ethereum's
 url = "2"          # URL resolution as browsers do it (WHATWG); already built for reqwest
 encoding_rs = "0.8"  # charsets as browsers decode them (WHATWG Encoding Standard, Firefox's)
 redis = { version = "1.8.1", default-features = false, features = ["tokio-comp"] }
