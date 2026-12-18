@@ -35,11 +35,11 @@ _Avoid_: entry, item; record for a Page
 ### Extraction
 
 **Artifact kind**:
-A category of information that can be requested: `onion` (`.onion` address), `favicon` (favicon URL), `inline-favicon` (favicon image embedded in the page as a `data:` URI), `tracking-id` (identifier of an analytics or advertising account), `cryptocurrency` (cryptocurrency address whose checksum is right).
+A category of information that can be requested: `onion` (`.onion` address), `favicon` (favicon URL), `inline-favicon` (favicon image embedded in the page as a `data:` URI), `tracking-id` (identifier of an analytics or advertising account), `cryptocurrency` (cryptocurrency address whose checksum is right), `server-banner` (software a server names in its `Server` or `X-Powered-By` header), `cookie-name` (name of a cookie a server sets).
 _Avoid_: data point, feature, target, observable
 
 **Artifact**:
-One value of an Artifact kind found in a crawled page, such as one `.onion` address, one favicon URL, one inline favicon image (identified by the SHA-256 of its bytes), one tracking identifier (`GTM-AB12CD3`), or one cryptocurrency address, written after its currency (`bitcoin:<address>`).
+One value of an Artifact kind found in a crawled page or in the response headers it came with, such as one `.onion` address, one favicon URL, one inline favicon image (identified by the SHA-256 of its bytes), one tracking identifier (`GTM-AB12CD3`), one cryptocurrency address, written after its currency (`bitcoin:<address>`), one server banner, written after its header (`server:nginx`), or one cookie name (`PHPSESSID`).
 _Avoid_: match, result
 
 **Page**:

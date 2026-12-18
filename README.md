@@ -15,8 +15,10 @@ Common Crawl publishes petabytes of crawled web pages. Each Shard of a Crawl (on
 | `inline-favicon` | Favicon images that HTML pages embed as base64 `data:` URIs | WARC |
 | `tracking-id` | Identifiers of analytics and advertising accounts (`GTM-`, `G-`, `UA-`, `AW-`, `ca-pub-`) | WARC, then WAT |
 | `cryptocurrency` | Bitcoin, litecoin, dash, tron and ethereum addresses whose checksum is right | WARC, then WAT + WET |
+| `server-banner` | Software a server names in its `Server` and `X-Powered-By` headers, per hostname and day | WARC, then WAT |
+| `cookie-name` | Names of the cookies a server sets, per hostname and day | WARC, then WAT |
 
-The words used here (Shard, Format, Archive, Artifact, Sighting, Plan, Job, Ramp, Bandwidth cap) are defined in [`GLOSSARY.md`](GLOSSARY.md).
+The words used here (Shard, Format, Archive, Artifact, Host, Sighting, Plan, Job, Ramp, Bandwidth cap) are defined in [`GLOSSARY.md`](GLOSSARY.md).
 
 ## Features
 
@@ -30,13 +32,14 @@ The project was built incrementally and now features the following:
 6. **Deduplication & results store** — Deduplicate Sightings and write them, Shard by Shard, to a kvrocks store, over a Unix socket or TCP
 7. **Concurrent processing** — Download and parse several Shards in parallel with async/tokio
 8. **Ripgrep-style parsing** — Transport (`-t`) and onion search engine (`--onion-engine`) selectable at runtime
-9. **Sighting metadata** — Record the page URL, crawl date and Shard of each Artifact found
+9. **Sighting metadata** — Record the page URL, crawl date and Shard of each Artifact found in a page; for one describing the server, the hostname and the day
 10. **In-memory parsing** — Parse from memory with `--transport memory` to skip disk I/O entirely
 11. **Resource guards** — Layered concurrency caps (CPU cores, available RAM, a process's share of it with `--max-memory`) prevent oversubscription and OOM; with `--bandwidth-share`, a Ramp of Jobs measures the download rate at the start, then a Bandwidth cap keeps all downloads to a share of it (75 % by default), leaving the rest of the link to whatever else uses it
 12. **Incremental extraction** — Pick Artifact kinds with `-e`; a later run adds kinds without redoing the ones already done
 13. **Format planning** — Per Shard, each requested kind reads the Formats that find the most of it: WARC (~1 GB). `--formats` forces smaller ones: with `wat,wet` (~240 MB), `onion` reads WAT + WET and `favicon` WAT, finding a little less. An Archive given up sends each kind reading it to its next Formats
 14. **HPC batch mode** — Split a Crawl across processes with `--offset` and `--limit`, each covering its own Slice of the paths file, all writing to one store; running the same command again retries only what its Slice left undone, and an Archive failing the same way on 3 runs is given up instead of retried forever. Across several nodes, every node writes to one store over TCP (the SLURM example in [`examples/slurm/`](examples/slurm/))
 15. **Tracking identifiers and cryptocurrency addresses** — On request (`-e tracking-id,cryptocurrency`), find the analytics and advertising accounts a page reports to, and the cryptocurrency addresses it shows; an address is recorded only once its checksum is verified
+16. **Server banners and cookie names** — On request (`-e server-banner,cookie-name`), record which hostnames answered with which `Server` and `X-Powered-By` values and set which cookies, and on which days
 
 Additional features:
 
@@ -96,6 +99,7 @@ cargo run -- warc.paths -e onion,favicon       # later: adds favicons, skips the
 cargo run -- warc.paths -e onion,inline-favicon  # onions and inline favicons, from the same WARC
 cargo run -- warc.paths -e inline-favicon --save-images images  # also write each image to images/
 cargo run -- warc.paths -e tracking-id,cryptocurrency  # account identifiers and cryptocurrency addresses
+cargo run -- wat.paths -e server-banner,cookie-name --formats wat  # what servers say of themselves, from the smaller WAT
 cargo run -- wat.paths.gz                      # any Format's paths file: Shards are the same
 cargo run -- warc.paths --formats wat,wet      # smaller Formats: a quarter of the download, fewer onions
 cargo run -- warc.paths -t disk                # parse from the downloaded file (default)
@@ -164,7 +168,8 @@ Formats made of them, and a forced Format no kind reads is not downloaded:
 | `wat,wet` | WAT + WET | WAT | ~240 MB (~170 MB for `favicon` alone) |
 | `warc,wat` | WARC | WARC | ~1 GB: no kind reads WAT |
 
-`cryptocurrency` reads the same Formats as `onion`, and `tracking-id` the same as `favicon`.
+`cryptocurrency` reads the same Formats as `onion`, and `tracking-id`,
+`server-banner` and `cookie-name` the same as `favicon`.
 
 A forced set that can't serve a requested kind is rejected at startup (`cannot extract favicon
 from wet: it needs warc or wat`); `inline-favicon` needs WARC. What each Format finds and misses:
@@ -212,15 +217,19 @@ link; give a run started while others download a smaller share. See
 ## Results Store
 
 Results go to a kvrocks store (the Redis protocol, kept on disk), written after each Shard;
-no results file is written. Each Sighting is one Page in an Artifact's set: the clearnet page
-where it was found, the crawl date, and the Shard (the Archive file name without its Format
-suffix, such as `.warc.gz`). Kinds are named as on the command line:
+no results file is written. A kind found in pages has Page Sightings: each is one Page in an
+Artifact's set, the clearnet page where it was found, the crawl date, and the Shard (the Archive
+file name without its Format suffix, such as `.warc.gz`). A kind describing the server
+(`server-banner`, `cookie-name`) has Host Sightings: each is one Host (hostname) and one day.
+Kinds are named as on the command line:
 
 | Key | Type | Content |
 |---|---|---|
 | `page:<id>` | hash | `page_url`, `date`, `shard` of one Page |
-| `<kind>:<artifact>` | set | ids of the Pages the Artifact was seen on |
+| `<kind>:<artifact>`, for a kind with Page Sightings | set | ids of the Pages the Artifact was seen on |
 | `page:<id>:<kind>` | set | the Page's Artifacts of that kind |
+| `<kind>:<artifact>`, for a kind with Host Sightings | set | `<day> <host>`, one per Host Sighting |
+| `host:<host>:<kind>` | set | `<day> <artifact>`: the Host's Artifacts of that kind |
 | `artifacts:<kind>` | set | every Artifact of the kind |
 | `image:<sha256>` | hash | an inline favicon's `media_type`, Shodan favicon hash (`mmh3`, the number `http.favicon.hash:` takes), `sha1` and `md5` |
 | `mmh3:<value>`, `sha1:<hex>`, `md5:<hex>` | set | SHA-256s of the inline favicons with that hash |
@@ -230,8 +239,9 @@ suffix, such as `.warc.gz`). Kinds are named as on the command line:
 
 An `<artifact>` is a `.onion` address, a favicon URL, the SHA-256 of an inline favicon (the
 store keeps no image bytes: `--save-images <dir>` writes each image to
-`<dir>/<first two hex digits of its SHA-256>/<SHA-256>`), a tracking identifier, or a
-cryptocurrency address after its currency (`cryptocurrency:bitcoin:<address>`). A Page's `<id>` is the first 16
+`<dir>/<first two hex digits of its SHA-256>/<SHA-256>`), a tracking identifier, a
+cryptocurrency address after its currency (`cryptocurrency:bitcoin:<address>`), a server banner
+after its header (`server-banner:server:nginx`), or a cookie name. A Page's `<id>` is the first 16
 bytes of the SHA-256 of `"<shard> <page_url>"`, in hex. For instance:
 
 ```sh
@@ -239,12 +249,13 @@ redis-cli -s /tmp/kvrocks.sock SMEMBERS artifacts:onion       # every onion foun
 redis-cli -s /tmp/kvrocks.sock SMEMBERS onion:<address>       # the Pages it was seen on
 redis-cli -s /tmp/kvrocks.sock HGETALL page:<id>              # one Page
 redis-cli -s /tmp/kvrocks.sock SMEMBERS mmh3:<value>          # the images with a Shodan hash
+redis-cli -s /tmp/kvrocks.sock SMEMBERS cookie-name:<name>    # the days and Hosts setting a cookie
 ```
 
 Sighting metadata is extracted from WARC headers (`WARC-Target-URI`, `WARC-Date`) during
 parsing; in WAT, whose own `WARC-Date` is when the WAT was generated, the crawl date is
-read from the JSON (`Envelope.WARC-Header-Metadata.WARC-Date`). Results are deduplicated
-on `(page_url, shard)` pairs, and every write only adds (`SADD`, `HSETNX`): the first date
+read from the JSON (`Envelope.WARC-Header-Metadata.WARC-Date`). Page Sightings are deduplicated
+on `(page_url, shard)` pairs, Host Sightings on `(day, host)`, and every write only adds (`SADD`, `HSETNX`): the first date
 or media type written is kept.
 
 A run only extracts the requested kinds not yet done for a Shard, and a pair joins

@@ -23,6 +23,10 @@ the most of it, and writes what it finds to a kvrocks store (see section 9):
   carries, with the pages that carry it.
 - `cryptocurrency`: every cryptocurrency address whose checksum is right, with
   its currency and the pages it appeared on.
+- `server-banner`: the software servers name in their `Server` and
+  `X-Powered-By` headers, with the Hosts that answered so and the days.
+- `cookie-name`: the names of the cookies servers set, with the Hosts and the
+  days.
 
 `-e` / `--extract` picks the kinds (default `onion,favicon`). All requested kinds
 are extracted in the same pass over each Archive.
@@ -87,6 +91,8 @@ listed from the one that finds the most to the one that finds the least:
 | `inline-favicon` | WARC | off |
 | `tracking-id` | WARC, then WAT | off |
 | `cryptocurrency` | WARC, then WAT + WET | off |
+| `server-banner` | WARC, then WAT | off |
+| `cookie-name` | WARC, then WAT | off |
 
 For each Shard, every kind still to do for it reads the first of its
 combinations made of Formats the Shard's Dataset publishes. The Shard's Plan
@@ -119,8 +125,8 @@ Formats, and a forced Format no kind reads is not downloaded.
 | `warc,wat` | WARC | WARC: WAT is not downloaded | WARC |
 | `wat` | rejected | WAT | rejected |
 
-`cryptocurrency` reads what `onion` reads, and `tracking-id` what `favicon`
-reads.
+`cryptocurrency` reads what `onion` reads; `tracking-id`, `server-banner` and
+`cookie-name` what `favicon` reads.
 
 A kind reading several Archives gets the union of what each one gave: Sightings
 are not joined record by record. A (Shard, kind) pair is done only when every
@@ -701,13 +707,23 @@ connection lost during the run (a network fault, the store restarted) is
 opened again: the write that finds it gone fails, leaving its pair undone
 (exit 3, section 11), and the next one connects anew.
 
+**Two shapes of Sighting.** A kind has one or the other, never both:
+
+- a *Page Sighting*, for what a page's content holds (`onion`, `favicon`,
+  `inline-favicon`, `tracking-id`, `cryptocurrency`): the Page, with its crawl
+  date and Shard;
+- a *Host Sighting*, for what describes the server (`server-banner`,
+  `cookie-name`): the Host that answered, and the day (section 14).
+
 **Keys.** Kinds are named as on the command line:
 
 | Key | Type | Content |
 |---|---|---|
 | `page:<id>` | hash | `page_url`, `date`, `shard` of one Page |
-| `<kind>:<artifact>` | set | ids of the Pages the Artifact was seen on |
+| `<kind>:<artifact>`, for a kind with Page Sightings | set | ids of the Pages the Artifact was seen on |
 | `page:<id>:<kind>` | set | the Page's Artifacts of that kind |
+| `<kind>:<artifact>`, for a kind with Host Sightings | set | `<day> <host>`, one per Host Sighting |
+| `host:<host>:<kind>` | set | `<day> <artifact>`: the Host's Artifacts of that kind |
 | `artifacts:<kind>` | set | every Artifact of the kind |
 | `image:<sha256>` | hash | `media_type` (declared by the first Page written), `mmh3` (signed decimal), `sha1`, `md5` (lowercase hex) |
 | `mmh3:<value>`, `sha1:<hex>`, `md5:<hex>` | set | SHA-256s of the inline favicons with that hash |
@@ -716,12 +732,13 @@ opened again: the write that finds it gone fails, leaving its pair undone
 | `failures:<archive>` | hash | `<run>`: the error message of each run that counted a failure on the Archive |
 
 `<artifact>` is the onion address, the favicon URL, the inline favicon's
-SHA-256, the tracking identifier, or the cryptocurrency address after its
-currency: `cryptocurrency:bitcoin:<address>`, where the kind ends at the first
-`:` and the currency at the second. A Page's `<id>` is the first 16 bytes of the SHA-256 of
+SHA-256, the tracking identifier, the cryptocurrency address after its
+currency (`cryptocurrency:bitcoin:<address>`, where the kind ends at the first
+`:` and the currency at the second), the server banner after its header
+(`server-banner:server:nginx`, split the same way), or the cookie name. A Page's `<id>` is the first 16 bytes of the SHA-256 of
 `"<shard> <page_url>"`, in lowercase hex: computed from the Page alone, so a
 Shard written again gives the same keys, and each set lists 32 characters per
-Page rather than its URL. One Sighting is one Page in an Artifact's set: the
+Page rather than its URL. One Page Sighting is one Page in an Artifact's set: the
 same page crawled in two Shards is two Pages, two Sightings. The forward sets
 link the kinds seen on one Page: from an onion to the inline favicons of the
 Pages naming it, then to their `mmh3`, and through `mmh3:<value>` to every
@@ -875,7 +892,7 @@ own machine can reach.
 | `-o`, `--offset N` | 0 | Skip the first N paths |
 | `-j`, `--jobs N` | CPU cores | Jobs: Shards in flight at once (capped, and with `--bandwidth-share` set by the Ramp, see section 8) |
 | `-d`, `--delete` | off | Delete each Shard's Archives from `download/` once parsed (not with `-t memory`) |
-| `-e`, `--extract K,...` | `onion,favicon` | Artifact kinds: `onion`, `favicon`, `inline-favicon`, `tracking-id`, `cryptocurrency` |
+| `-e`, `--extract K,...` | `onion,favicon` | Artifact kinds: `onion`, `favicon`, `inline-favicon`, `tracking-id`, `cryptocurrency`, `server-banner`, `cookie-name` |
 | `--formats F,...` | per kind, those finding the most (WARC) | Force the Formats a run may download: `warc`, `wat`, `wet` (section 2) |
 | `-t`, `--transport T` | `disk` | `disk`, `memory` or `mmap` |
 | `--max-memory GB` | available RAM | With `-t memory`, the most RAM the process's downloads may hold, in GB of 2^30 bytes (section 8) |
@@ -974,6 +991,65 @@ One pass over the bytes finds the three families. It looks at the words of 14 to
 75 letters and digits, and reads few of the other bytes: fourteen bytes at a
 time, from the last one back, up to the first that is no letter or digit.
 
+## 14. Server banners, cookie names and Host Sightings
+
+Code: `ServerBannerExtractor` and `CookieNameExtractor` in `src/extractor.rs`,
+`PageRecord::response_headers` in `src/page_record.rs`, `HostSighting` in
+`src/artifact.rs`.
+
+Requested with `-e server-banner,cookie-name` (neither is in the default list).
+
+**What matches.** Header names are compared ignoring case.
+
+| Kind | Header | Artifact |
+|---|---|---|
+| `server-banner` | each `Server` | `server:<value>` |
+| | each `X-Powered-By` | `x-powered-by:<value>` |
+| `cookie-name` | each `Set-Cookie` | the text before the first `=`, in the part before the first `;` |
+
+The header is part of a banner because `nginx` can be the value of either. A
+cookie without a `=` of its own has no name (`flag; Path=/`) and gives nothing;
+a cookie's value is never kept. Whitespace around a value is removed, and a
+value that is then empty, longer than 256 bytes or not UTF-8 is dropped. The
+rest is kept as written: `nginx` and `Nginx` are two Artifacts.
+
+**Where it looks.** The headers of every response, whatever its content type:
+the lines before the blank one in WARC, the `Headers` object in WAT, which
+writes a header sent several times as one member holding an array. WET keeps no
+header. WARC and WAT gave the same numbers of Artifacts and Host Sightings over 3
+Shards of CC-MAIN-2026-34, so `--formats wat` costs these kinds nothing but
+download. In a value folded over several lines (a form HTTP has dropped), WARC
+gives the first line.
+
+**What a Host Sighting keeps.** The *Host*, the hostname of the page's URL, and
+the *day*, the date of the response's `WARC-Date` (UTC):
+
+- the Host is in lower case, without scheme or port: `https://Example.com:8443/a`
+  and `http://example.com/b` are on one Host. An internationalised name is
+  written as DNS holds it (`xn--bcher-kva.example`), an address as in the URL
+  (`192.0.2.7`, `[2001:db8::1]`). A URL without a host gives nothing;
+- the page's URL, the time of day and the Shard are not kept: which page showed
+  the value, and which Shard it was read from, can't be told from the store.
+
+A server gives the same headers on page after page: a Crawl holds some fifty
+pages of each Host, spread over its Shards, and one entry per Host and day
+stands for all those read that day.
+
+**Reading them.** Both sets of a Host Sighting start each member with the day:
+split it at its first space, the rest is the Host or the Artifact, spaces
+included. Sorted, the members are in date order, so the first and the last give
+when a value was first and last seen. The tool computes neither.
+
+```sh
+# The Hosts setting a cookie, by day.
+redis-cli -s /tmp/kvrocks.sock SMEMBERS cookie-name:<name> | sort
+# First, then last seen of a banner on one Host (a value with spaces needs the quotes).
+redis-cli -s /tmp/kvrocks.sock SMEMBERS "server-banner:server:<value>" | awk -v h='<host>' '$2 == h' | sort | head -1
+redis-cli -s /tmp/kvrocks.sock SMEMBERS "server-banner:server:<value>" | awk -v h='<host>' '$2 == h' | sort | tail -1
+# Everything a Host's banners said over time.
+redis-cli -s /tmp/kvrocks.sock SMEMBERS host:<host>:server-banner | sort
+```
+
 ## Known limitations
 
 Behaviour that is surprising or incomplete today, roughly in order of impact.
@@ -1028,6 +1104,14 @@ Behaviour that is surprising or incomplete today, roughly in order of impact.
 - **An identifier or address right after an escape is missed.** In
   `\nGTM-…` (a script's string, or WAT's JSON) or `%3AGTM-…` (an encoded URL),
   the escape's last letter or digit touches it, and reads as part of it.
+- **A server's headers may not be the server's.** A content-delivery network
+  or proxy in front of a site answers in its place: `server:cloudflare` says
+  nothing of the machine behind it, and some cookies are the network's too.
+  Many servers send no banner, and one can be edited: absent or false, it
+  proves nothing about the software running.
+- **Host Sightings don't say how often.** One page or a thousand on a Host in a
+  day are one Host Sighting. Common Crawl visits a Host when it does: a day
+  without one says nothing.
 - **The WARC favicon scanner reads only the tags it needs.**
   - Start tags other than `<link>`, `<meta>`, `<base>` and the text-only
     elements are passed over at their `<`, their attributes unread. Markup

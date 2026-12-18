@@ -1820,3 +1820,81 @@ The compiler writes one copy per function given, and can inline the call.
 **`collect` into an `Option`**
 `iter.map(value_of).collect::<Option<Vec<_>>>()` gives `Some(vec)` if every item is `Some`, and
 stops at the first `None`: a word with one character outside the alphabet is no address.
+
+## Step 38: Host Sightings, with `server-banner` and `cookie-name`
+
+### What we built
+
+Two kinds describing the server rather than a page's content, on request only
+(`-e server-banner,cookie-name`): the software it names in its `Server` and `X-Powered-By`
+headers, and the names of the cookies it sets. Nearly every page carries some, and the question
+asked of them is about the server: which Hosts answered so, and when. So they have a second shape
+of Sighting, a Host and a day, where the other kinds keep a page and its Shard.
+
+- **Response headers** (`PageRecord::response_headers`): names and values in order, as written,
+  the same list from WARC's lines and WAT's JSON.
+- **Host Sightings** (`HostSighting` in `src/artifact.rs`): the hostname of the page's URL as the
+  `url` crate normalises it, and the day of its `WARC-Date`. `Findings` has a third variant for
+  them; `Findings::empty`, the one `match` giving each kind its shape, doesn't compile until a new
+  kind has one.
+- **Store** (`src/store.rs`): `<kind>:<artifact>` lists `<day> <host>`, `host:<host>:<kind>` lists
+  `<day> <artifact>`, and no `page:<id>` is written. The other kinds' keys, the marks and the
+  order of writes didn't change.
+- **Tests**: `tests/host_sightings.rs` (header lists, Host and day, both kinds on every
+  Transport), `tests/store.rs` (the exact keys, a Shard written twice, a failing write), both
+  kinds in the characterization fixture, and `server-banner` beside `onion` in
+  `tests/crawl_cli.rs`.
+
+WAT's headers were first read with the rest of its JSON. Headers `serde` can't read (half of a
+surrogate pair, an array in place of the object) then lost the whole record, for every kind. They are
+now read apart, on first use: such a record only loses its headers, and a run without these kinds
+does no more work than before.
+
+Measured with the parser on 3 Shards of CC-MAIN-2026-34. WARC and WAT gave the same counts:
+
+| Shard | Kind | Artifacts | Host Sightings |
+|---|---|---|---|
+| `…20260807101845…-00000` | `server-banner` | 1,247 | 24,337 |
+| | `cookie-name` | 6,631 | 19,837 |
+| `…20260812074805…-00000` | `server-banner` | 1,282 | 24,411 |
+| | `cookie-name` | 6,354 | 19,538 |
+| `…20260817095816…-00000` | `server-banner` | 1,232 | 24,374 |
+| | `cookie-name` | 6,333 | 20,050 |
+
+Parsing (release, best of the runs, on a machine busy with other work) took 1.7 s per WAT for
+`onion,favicon` and 2.2 s with both kinds added; per WARC, 6.6 s and 6.8 s.
+
+Writing one kind of one Shard to a local kvrocks over TCP (one Job, three rounds, each from an
+empty store) took 0.3 to 0.4 s for `server-banner`, the same for `cookie-name`, and 1.4 to 1.7 s
+for `favicon`. After the 3 Shards the store held 2,393 distinct banners and 15,638 distinct
+cookie names. A second run with the same kinds skipped all 3 Shards.
+
+### Rust concepts introduced
+
+**A hand-written `Deserialize`**
+`serde` reads a JSON object into a struct or a map, and neither keeps the order of unknown members.
+A `Visitor` receives what the parser meets: its `visit_map` is given a `MapAccess`, whose
+`next_entry` returns the members one by one, here pushed to a `Vec`. `Deserialize::deserialize`
+only says which visitor to use and what it expects (`deserialize_map`).
+
+**`#[serde(untagged)]`**
+An enum whose variants are told apart by their content: `serde` tries each in order. `One(string)`,
+`Several(array)`, then `Other(IgnoredAny)`, which accepts and drops anything.
+
+**`'de: 'a`**
+A bound between lifetimes: `'de` lasts at least as long as `'a`. `Deserialize<'de>` for a type
+holding `Cow<'a, str>` needs it to borrow from the input.
+
+**`OnceCell` as a lazy field**
+`get_or_init(&self, …)` fills the cell on the first call and returns a reference to its content on
+every one: a value computed at most once, through a shared reference. `OnceCell` is for one
+thread; `OnceLock` is the same across threads.
+
+**Derived `Ord` and `BTreeSet`**
+`#[derive(PartialOrd, Ord)]` compares fields in declaration order: with `day` first, a set of Host
+Sightings is in date order. A `BTreeSet` finds a value by halving, where a `Vec` is searched from
+its start: it matters for a banner seen on 3,800 Hosts of one Shard.
+
+**`str::get` with a range**
+`date.get(..10)` returns `None` when the text is shorter, or when byte 10 falls inside a character;
+`&date[..10]` panics.
